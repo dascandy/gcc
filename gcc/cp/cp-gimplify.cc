@@ -3112,8 +3112,9 @@ cp_genericize (tree fndecl)
 	}
     }
 
-  /* If we're a clone, the body is already GIMPLE.  */
-  if (DECL_CLONED_FUNCTION_P (fndecl))
+  /* If we're a clone, the body is already GIMPLE.  So is that of a
+     va_list clone (contract_define_sip_va_clone).  */
+  if (DECL_CLONED_FUNCTION_P (fndecl) || contract_sip_va_clone_p (fndecl))
     return;
 
   /* P3100 (assume): a routed sanitizer check that resolves to assume is not

@@ -20734,7 +20734,8 @@ store_parm_decls (tree current_function_parms)
 
   /* Register cleanups for parameters with trivial_abi attribute, the cleanup
      of which is the callee's responsibility.  */
-  if (!processing_template_decl && !DECL_CLONED_FUNCTION_P (fndecl))
+  if (!processing_template_decl && !DECL_CLONED_FUNCTION_P (fndecl)
+      && !contract_sip_va_clone_p (fndecl))
     for (tree parm = DECL_ARGUMENTS (fndecl); parm; parm = DECL_CHAIN (parm))
       {
 	if (TREE_CODE (parm) == PARM_DECL)
@@ -21042,8 +21043,9 @@ finish_function (bool inline_p)
     }
   else
   /* For a cloned function, we've already got all the code we need;
-     there's no need to add any extra bits.  */
-  if (!DECL_CLONED_FUNCTION_P (fndecl))
+     there's no need to add any extra bits.  Nor for a va_list clone
+     (contract_define_sip_va_clone).  */
+  if (!DECL_CLONED_FUNCTION_P (fndecl) && !contract_sip_va_clone_p (fndecl))
     {
       /* Make it so that `main' always returns 0 by default.  */
       if (DECL_MAIN_FREESTANDING_P (current_function_decl)
@@ -21248,7 +21250,8 @@ finish_function (bool inline_p)
   if (warn_unused_but_set_parameter
       && !processing_template_decl
       && errorcount == unused_but_set_errorcount
-      && !DECL_CLONED_FUNCTION_P (fndecl))
+      && !DECL_CLONED_FUNCTION_P (fndecl)
+      && !contract_sip_va_clone_p (fndecl))
     {
       tree decl;
 
@@ -21279,7 +21282,8 @@ finish_function (bool inline_p)
   /* Possibly warn about unused parameters.  */
   if (warn_unused_parameter
       && !processing_template_decl
-      && !DECL_CLONED_FUNCTION_P (fndecl))
+      && !DECL_CLONED_FUNCTION_P (fndecl)
+      && !contract_sip_va_clone_p (fndecl))
     do_warn_unused_parameter (fndecl);
 
   /* Genericize before inlining.  */

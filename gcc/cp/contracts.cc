@@ -5564,6 +5564,249 @@ contract_sip_entry (tree fn)
   return entry;
 }
 
+/* va_list clones (-ffast-contracts with P3097).
+
+   The SIP entry of a C-variadic function F cannot pass F's variadic
+   arguments on: no function compiled from GIMPLE can.  Instead it starts a
+   va_list itself, and calls F's va_list clone (F.va), or a per-SIP thunk
+   that does, with it.  F.va has F's parameters, a va_list after them and
+   no `...'; its body is a copy of F's, each va_start of which is a va_copy
+   of that va_list.  F.va does not read the static chain, so it has F's
+   linkage and visibility, and is defined wherever F is.  Every C-variadic
+   virtual function has an entry and a clone (contract_sip_entry_p), so
+   that whatever function a slot of a C-variadic function holds, it can
+   take the variadic arguments as a va_list.  */
+
+/* True if FN is a C-variadic virtual function that has a va_list clone,
+   and a SIP entry (contract_sip_entry_p).  Not an immediate function.  */
+
+static bool
+sip_va_function_p (tree fn)
+{
+  return (TREE_CODE (fn) == FUNCTION_DECL
+	  && fast_contracts_virtual_p (fn)
+	  && stdarg_p (TREE_TYPE (fn))
+	  && !DECL_THUNK_P (fn)
+	  && !DECL_IMMEDIATE_FUNCTION_P (fn)
+	  && !contract_sip_entry_target (fn));
+}
+
+/* F -> F.va, and F.va -> F.  */
+
+static GTY(()) hash_map<tree, tree, pch_traits> *sip_va_clones;
+static GTY(()) hash_map<tree, tree, pch_traits> *sip_va_origins;
+
+/* True if FN is a va_list clone, whose body is copied from a body already
+   genericized, as a clone of a constructor or destructor is
+   (DECL_CLONED_FUNCTION_P).  */
+
+bool
+contract_sip_va_clone_p (tree fn)
+{
+  return hash_map_safe_get (sip_va_origins, fn);
+}
+
+/* The type a va_list is passed as, as the va_list argument of the
+   builtins is (c_common_nodes_and_builtins).  */
+
+static tree
+sip_va_arg_type ()
+{
+  if (TREE_CODE (va_list_type_node) == ARRAY_TYPE)
+    return build_pointer_type (TREE_TYPE (va_list_type_node));
+  return va_list_type_node;
+}
+
+/* The type of the va_list clone, or of a per-SIP thunk, of FN: FN's, with
+   a va_list after its parameters instead of `...'.  */
+
+static tree
+sip_va_type (tree fn)
+{
+  tree type = TREE_TYPE (fn);
+  tree args = NULL_TREE, *last = &args;
+  for (tree a = TREE_CHAIN (TYPE_ARG_TYPES (type)); a; a = TREE_CHAIN (a))
+    {
+      *last = build_tree_list (NULL_TREE, TREE_VALUE (a));
+      last = &TREE_CHAIN (*last);
+    }
+  *last = tree_cons (NULL_TREE, sip_va_arg_type (), void_list_node);
+  tree t = build_method_type_directly (TYPE_METHOD_BASETYPE (type),
+				       TREE_TYPE (type), args);
+  t = build_ref_qualified_type (t, type_memfn_rqual (type));
+  t = cp_build_type_attribute_variant (t, TYPE_ATTRIBUTES (type));
+  return build_exception_variant (t, TYPE_RAISES_EXCEPTIONS (type));
+}
+
+/* Copies of the parameters of FN for DECL, a function made from it, and if
+   VA, a va_list parameter after them.  If FORWARDED, DECL passes them on as
+   a thunk does (copy_forwarded_parm), else they are FN's own as they are.  */
+
+static tree
+sip_copy_parms (tree fn, tree decl, bool va, bool forwarded)
+{
+  tree parms = NULL_TREE, *last = &parms;
+  for (tree p = DECL_ARGUMENTS (fn); p; p = DECL_CHAIN (p))
+    {
+      *last = forwarded ? copy_forwarded_parm (p, decl) : copy_decl (p);
+      suppress_warning (*last);
+      DECL_CONTEXT (*last) = decl;
+      last = &DECL_CHAIN (*last);
+    }
+  if (va)
+    {
+      tree ap = build_decl (DECL_SOURCE_LOCATION (fn), PARM_DECL,
+			    get_identifier ("__va"), sip_va_arg_type ());
+      DECL_ARG_TYPE (ap) = sip_va_arg_type ();
+      DECL_ARTIFICIAL (ap) = true;
+      TREE_USED (ap) = true;
+      DECL_READ_P (ap) = true;
+      DECL_CONTEXT (ap) = decl;
+      *last = ap;
+    }
+  return parms;
+}
+
+/* The va_list clone of FN, a C-variadic function with a SIP entry,
+   declared; contract_define_sip_va_clone defines it where FN is.  */
+
+static tree
+contract_sip_va_clone (tree fn)
+{
+  if (tree *clone = hash_map_safe_get (sip_va_clones, fn))
+    return *clone;
+  location_t loc = DECL_SOURCE_LOCATION (fn);
+  char *nn = concat (IDENTIFIER_POINTER (DECL_NAME (fn)), ".va", NULL);
+  tree clone = build_lang_decl_loc (loc, FUNCTION_DECL, get_identifier (nn),
+				    sip_va_type (fn));
+  free (nn);
+  nn = concat (IDENTIFIER_POINTER (DECL_ASSEMBLER_NAME (fn)), ".va", NULL);
+  SET_DECL_ASSEMBLER_NAME (clone, get_identifier (nn));
+  free (nn);
+  DECL_CONTEXT (clone) = DECL_CONTEXT (fn);
+  DECL_ARTIFICIAL (clone) = true;
+  DECL_IGNORED_P (clone) = true;
+  TREE_THIS_VOLATILE (clone) = TREE_THIS_VOLATILE (fn);
+  TREE_NOTHROW (clone) = TREE_NOTHROW (fn);
+  DECL_INITIAL (clone) = NULL_TREE;
+  DECL_RESULT (clone) = NULL_TREE;
+  DECL_ARGUMENTS (clone) = sip_copy_parms (fn, clone, /*va=*/true,
+					   /*forwarded=*/false);
+  TREE_PUBLIC (clone) = TREE_PUBLIC (fn);
+  DECL_EXTERNAL (clone) = TREE_PUBLIC (fn);
+  DECL_VISIBILITY (clone) = DECL_VISIBILITY (fn);
+  DECL_VISIBILITY_SPECIFIED (clone) = DECL_VISIBILITY_SPECIFIED (fn);
+  hash_map_maybe_create<hm_ggc> (sip_va_clones);
+  hash_map_maybe_create<hm_ggc> (sip_va_origins);
+  sip_va_clones->put (fn, clone);
+  sip_va_origins->put (clone, fn);
+  return clone;
+}
+
+/* walk_tree callback for contract_define_sip_va_clone: make each va_start
+   in the body of a va_list clone a va_copy of its va_list parameter, DATA.
+   Return what the clone cannot do without FN's own variadic arguments.  */
+
+static tree
+sip_va_start_to_copy_r (tree *tp, int *walk_subtrees, void *data)
+{
+  if (TYPE_P (*tp))
+    {
+      *walk_subtrees = 0;
+      return NULL_TREE;
+    }
+  if (TREE_CODE (*tp) != CALL_EXPR)
+    return NULL_TREE;
+  tree fndecl = get_callee_fndecl (*tp);
+  if (!fndecl || !fndecl_built_in_p (fndecl, BUILT_IN_NORMAL))
+    return NULL_TREE;
+  switch (DECL_FUNCTION_CODE (fndecl))
+    {
+    case BUILT_IN_VA_START:
+      *tp = build_call_expr_loc (EXPR_LOCATION (*tp),
+				 builtin_decl_explicit (BUILT_IN_VA_COPY), 2,
+				 CALL_EXPR_ARG (*tp, 0), (tree) data);
+      *walk_subtrees = 0;
+      return NULL_TREE;
+    case BUILT_IN_NEXT_ARG:
+    case BUILT_IN_VA_ARG_PACK:
+    case BUILT_IN_VA_ARG_PACK_LEN:
+    case BUILT_IN_APPLY_ARGS:
+      return *tp;
+    default:
+      return NULL_TREE;
+    }
+}
+
+/* FN, a function whose body has just been genericized, is to be emitted
+   (expand_or_defer_fn).  If it is a C-variadic function with a SIP entry,
+   define its va_list clone, with FN's linkage, from a copy of its body, as
+   maybe_clone_body defines the clones of a constructor.  */
+
+void
+contract_define_sip_va_clone (tree fn)
+{
+  if (!sip_va_function_p (fn) || DECL_REALLY_EXTERN (fn))
+    return;
+  tree clone = contract_sip_va_clone (fn);
+  if (DECL_INITIAL (clone))
+    return;
+  if (!tree_versionable_function_p (fn))
+    {
+      sorry_at (DECL_SOURCE_LOCATION (fn), "%<-ffast-contracts%>: making a "
+		"%<va_list%> copy of %qD", fn);
+      return;
+    }
+
+  DECL_SOURCE_LOCATION (clone) = DECL_SOURCE_LOCATION (fn);
+  DECL_EXTERNAL (clone) = false;
+  DECL_INTERFACE_KNOWN (clone) = true;
+  DECL_NOT_REALLY_EXTERN (clone) = true;
+  if (TREE_PUBLIC (fn) && vague_linkage_p (fn))
+    comdat_linkage (clone);
+  DECL_FUNCTION_SPECIFIC_TARGET (clone) = DECL_FUNCTION_SPECIFIC_TARGET (fn);
+  DECL_FUNCTION_SPECIFIC_OPTIMIZATION (clone)
+    = DECL_FUNCTION_SPECIFIC_OPTIMIZATION (fn);
+
+  push_to_top_level ();
+  start_preparsed_function (clone, NULL_TREE, SF_PRE_PARSED);
+  /* The copied body returns what FN's does.  */
+  current_function_returns_value = 1;
+
+  hash_map<tree, tree> decl_map;
+  for (tree p = DECL_ARGUMENTS (fn), q = DECL_ARGUMENTS (clone); p;
+       p = DECL_CHAIN (p), q = DECL_CHAIN (q))
+    decl_map.put (p, q);
+  decl_map.put (DECL_RESULT (fn), DECL_RESULT (clone));
+
+  /* As clone_body copies the body of a constructor.  */
+  copy_body_data id;
+  memset (&id, 0, sizeof (id));
+  id.src_fn = fn;
+  id.dst_fn = clone;
+  id.src_cfun = DECL_STRUCT_FUNCTION (fn);
+  id.decl_map = &decl_map;
+  id.copy_decl = copy_decl_no_change;
+  id.transform_call_graph_edges = CB_CGE_DUPLICATE;
+  id.transform_new_cfg = true;
+  id.transform_return_to_modify = false;
+  tree stmts = DECL_SAVED_TREE (fn);
+  walk_tree (&stmts, copy_tree_body_r, &id, NULL);
+
+  tree ap = tree_last (DECL_ARGUMENTS (clone));
+  if (tree bad = walk_tree_without_duplicates (&stmts, sip_va_start_to_copy_r,
+					       ap))
+    sorry_at (cp_expr_loc_or_loc (bad, DECL_SOURCE_LOCATION (fn)),
+	      "%<-ffast-contracts%>: making a %<va_list%> copy of %qD, which "
+	      "uses %qE", fn, CALL_EXPR_FN (bad));
+  append_to_statement_list_force (stmts, &DECL_SAVED_TREE (clone));
+
+  cp_function_chain->can_throw = !TREE_NOTHROW (fn);
+  tree done = finish_function (/*inline_p=*/false);
+  expand_or_defer_fn (done);
+  pop_from_top_level ();
+}
+
 /* FN is the function a slot of a vtable being built calls, a function or
    a thunk, and FN_ORIGINAL the function it calls in the end
    (build_vtbl_initializer).  Return what the slot holds instead: if
@@ -16474,12 +16717,8 @@ build_sip_thunk (tree fn, tree base)
   TREE_THIS_VOLATILE (thunk) = TREE_THIS_VOLATILE (fn);
   DECL_INITIAL (thunk) = NULL_TREE;
   DECL_RESULT (thunk) = NULL_TREE;
-  tree *last = &DECL_ARGUMENTS (thunk);
-  for (tree p = DECL_ARGUMENTS (fn); p; p = DECL_CHAIN (p))
-    {
-      *last = copy_forwarded_parm (p, thunk);
-      last = &DECL_CHAIN (*last);
-    }
+  DECL_ARGUMENTS (thunk) = sip_copy_parms (fn, thunk, /*va=*/false,
+					   /*forwarded=*/true);
   set_sip_linkage (thunk, fn);
   return thunk;
 }

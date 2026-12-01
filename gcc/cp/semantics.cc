@@ -6029,6 +6029,9 @@ expand_or_defer_fn (tree fn)
       /* Give a function with a postcheck entry point its final body, and
 	 the entry point its definition.  */
       contract_split_postcheck_entry (fn);
+      /* -ffast-contracts: the va_list clone of a C-variadic virtual
+	 function.  */
+      contract_define_sip_va_clone (fn);
 
       function_depth++;
 
