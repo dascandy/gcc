@@ -3627,9 +3627,19 @@ check none of this.
 @item
 At the second entry point of a function (see
 @option{-fcontract-postcheck-entry}), GCC assumes each precondition that
-the function enforces or assumes, including one whose predicate calls a
-function or has side effects.
+the function enforces or assumes.  A precondition whose predicate calls a
+function that is neither inline nor declared @code{const} or @code{pure}
+is assumed only if the function assumes it.
 @end itemize
+
+When optimizing, except with @option{-Og} or @option{-fcontracts-p4405},
+GCC makes these assumptions by evaluating the predicate again, so that
+the optimizers can use what it says about memory and about the results
+of calls, and can then remove the evaluation.  A predicate that calls a
+function that is neither inline nor declared @code{const} or @code{pure}
+(@pxref{Common Function Attributes}) is instead assumed as
+@code{[[assume]]} assumes its expression, without evaluating it, since
+the optimizers could not remove that call.
 
 With @option{-fcontracts-p3097}, a call through a vtable passes, in the
 static chain register (@code{%r10} on x86-64), the @dfn{static interface

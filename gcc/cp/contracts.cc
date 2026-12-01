@@ -43,6 +43,7 @@ along with GCC; see the file COPYING3.  If not see
 #include "stor-layout.h"
 #include "intl.h"
 #include "cgraph.h"
+#include "calls.h"
 #include "contracts-shadow.h"
 #include "opts.h"
 #include "output.h"
@@ -9369,19 +9370,70 @@ retarget_wrapper_call (tree wrapdecl, tree from, tree to)
 /* -ffast-contracts: true if the assumptions it derives from contract
    checks made elsewhere (CONTRACT_EVALUATED_ASSUMPTION_P) evaluate their
    predicates, as `if (!P) __builtin_unreachable ()', rather than being
-   lowered as [[assume]] lowers its own.  The other side of the call has
-   just evaluated the same predicate, and side effects of contract
-   predicates are of no concern under -ffast-contracts, so a predicate is
-   evaluated whatever it does.  Not without optimization, where the
-   evaluation would stay, nor under -Og, where __builtin_unreachable traps,
-   nor under -fcontracts-p4405, whose analysis evaluations a predicate's
-   calls would be subject to again.  */
+   lowered as [[assume]] lowers its own -- those whose predicate
+   fast_contracts_evaluable_p allows.  The other side of the call has just
+   evaluated the same predicate, and side effects of contract predicates
+   are of no concern under -ffast-contracts.  Not without optimization,
+   where the evaluation would stay, nor under -Og, where
+   __builtin_unreachable traps, nor under -fcontracts-p4405, whose analysis
+   evaluations a predicate's calls would be subject to again.  */
 
 static bool
 fast_contracts_evaluate_assumptions_p ()
 {
   return (flag_fast_contracts && optimize && !optimize_debug
 	  && !flag_contracts_p4405);
+}
+
+/* walk_tree callback for fast_contracts_evaluable_p: a call that the
+   optimizers can neither remove nor see into.  A call of a function that
+   is const or pure (and known to return) is removed once its result is
+   used, and one of an inline function is expected to be inlined, so that
+   what remains of the evaluation goes too.  Any other call -- of a
+   function defined elsewhere, through a pointer or a vtable -- would be
+   made once more than the check makes it.  */
+
+static tree
+fast_contracts_opaque_call_r (tree *tp, int *walk_subtrees, void *)
+{
+  if (TYPE_P (*tp))
+    {
+      *walk_subtrees = 0;
+      return NULL_TREE;
+    }
+  if (TREE_CODE (*tp) != CALL_EXPR && TREE_CODE (*tp) != AGGR_INIT_EXPR)
+    return NULL_TREE;
+  /* An internal function, such as .ASSUME.  */
+  if (TREE_CODE (*tp) == CALL_EXPR && !CALL_EXPR_FN (*tp))
+    return NULL_TREE;
+  tree fn = cp_get_callee_fndecl_nofold (*tp);
+  if (!fn)
+    return *tp;
+  int flags = flags_from_decl_or_type (fn);
+  if ((flags & (ECF_CONST | ECF_PURE))
+      && !(flags & ECF_LOOPING_CONST_OR_PURE))
+    return NULL_TREE;
+  if (DECL_DECLARED_INLINE_P (fn))
+    return NULL_TREE;
+  return *tp;
+}
+
+/* -ffast-contracts: true if an assumption of COND, a predicate, is made by
+   evaluating it (see fast_contracts_evaluate_assumptions_p): if it has no
+   side effects, or makes no call that fast_contracts_opaque_call_r finds.
+   Otherwise the evaluation would cost a call the optimizers cannot remove,
+   with what that call does, and an [[assume]] of COND, which never
+   evaluates it, is made instead.  The optimizers can use what that says
+   about the values of scalars only, not what it says about memory or about
+   the results of calls.  */
+
+static bool
+fast_contracts_evaluable_p (tree cond)
+{
+  return (!TREE_SIDE_EFFECTS (cond)
+	  || !cp_walk_tree_without_duplicates (&cond,
+					       fast_contracts_opaque_call_r,
+					       NULL));
 }
 
 /* -ffast-contracts: true if CONTRACT, one of the contracts of FNDECL, is a
@@ -13555,12 +13607,12 @@ build_contract_assumption (tree contract)
     }
   tree cond = unshare_expr (CONTRACT_CONDITION (contract));
   cond = fold_build_cleanup_point_expr (TREE_TYPE (cond), cond);
-  /* -ffast-contracts: evaluate the predicate, whatever its side effects,
-     and let the optimizers take it to hold where it is true.  Unlike
-     [[assume]], this lets them use what the predicate says about memory
-     and the results of calls, and inlining (or LTO) can remove what the
-     evaluation costs.  */
-  if (evaluated)
+  /* -ffast-contracts: evaluate the predicate and let the optimizers take
+     it to hold where it is true.  Unlike [[assume]], this lets them use
+     what the predicate says about memory and the results of calls, and
+     they can remove what the evaluation costs, unless it makes a call
+     they cannot see into (fast_contracts_evaluable_p).  */
+  if (evaluated && fast_contracts_evaluable_p (cond))
     {
       location_t loc = EXPR_LOCATION (contract);
       return build3_loc (loc, COND_EXPR, void_type_node, cond, void_node,
@@ -17900,9 +17952,12 @@ add_postcheck_premises (tree fndecl)
       /* A predicate that calls a function is outlined into a function of
 	 its own, and under D4405 its calls' preconditions would be analyzed
 	 again; assume one only where the function assumes it too.  Under
-	 -ffast-contracts the predicate is evaluated instead, whatever it
-	 does: the caller has just evaluated it.  */
-      bool evaluated = fast_contracts_evaluate_assumptions_p ();
+	 -ffast-contracts the predicate is evaluated instead, as the caller
+	 has just evaluated it, unless that would cost a call the optimizers
+	 cannot remove.  */
+      bool evaluated
+	= (fast_contracts_evaluate_assumptions_p ()
+	   && fast_contracts_evaluable_p (CONTRACT_CONDITION (contract)));
       if (!evaluated
 	  && (sem != CES_ASSUME || flag_contracts_p4405)
 	  && (TREE_SIDE_EFFECTS (CONTRACT_CONDITION (contract))

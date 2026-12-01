@@ -1,8 +1,8 @@
 // -ffast-contracts: the caller-side wrapper's assumption of a postcondition
-// whose predicate calls a function evaluates the predicate, calls
-// included, whatever their side effects.  The optimizers can use the
-// result of a call to a pure or an inline function; a call to a function
-// they cannot see is made again.
+// whose predicate calls a pure or an inline function evaluates the
+// predicate, so the optimizers can use the result of the call.  One whose
+// predicate calls a function they cannot see is made as [[assume]] makes
+// its own, so that call is not made again.
 // { dg-do compile { target { c++26 && { i?86-*-linux* x86_64-*-linux* } } } }
 // { dg-additional-options "-fcontracts -ffast-contracts -O2" }
 
@@ -45,5 +45,5 @@ use_ext (int x)
 }
 
 // { dg-final { scan-assembler-not {_Z4deadv} } }
-// The assumption in use_ext calls ext_ok once.
-// { dg-final { scan-assembler-times {\t(?:call|jmp)\t_Z6ext_oki\n} 1 } }
+// The assumption in use_ext does not call ext_ok.
+// { dg-final { scan-assembler-not {_Z6ext_oki} } }
