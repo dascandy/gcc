@@ -290,6 +290,7 @@ extern void place_override_shadows_alone	(override_shadows *);
 extern void finish_function_outlined_contracts	(tree);
 extern void set_contract_functions		(tree, tree, tree);
 
+extern tree contract_pmf_thunk		(tree, bool);
 extern tree maybe_contract_wrap_call		(tree, tree,
 						 bool = false);
 extern bool emit_contract_wrapper_func		(bool);

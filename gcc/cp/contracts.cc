@@ -5050,6 +5050,49 @@ build_contract_wrapper_function (tree fndecl)
   return wrapdecl;
 }
 
+/* P3097: true if the wrapper of a virtual call of FN, a function, is
+   shared by the translation units (make_virtual_wrapper_comdat), since a
+   pointer to member function made from FN may point to it
+   (contract_pmf_thunk): if FN is virtual and not C-variadic.  Not with
+   -fcontracts-p4405, whose analysis evaluations work from the contracts as
+   P3097 places them on a virtual call.  */
+
+static bool
+p3097_virtual_wrapper_shared_p (tree fn)
+{
+  return (flag_contracts_p3097
+	  && !flag_contracts_p4405
+	  && DECL_VIRTUAL_P (fn)
+	  && !stdarg_p (TREE_TYPE (fn)));
+}
+
+/* P3097: give WRAPDECL, the wrapper of a virtual call of FNDECL, vague
+   linkage under a name of its own that every translation unit gives it,
+   since a pointer to member function made from FNDECL points to it
+   (contract_pmf_thunk), and such pointers compare equal whichever
+   translation unit made them.  Its visibility is FNDECL's.  The wrapper
+   of a function with internal linkage stays internal.  */
+
+static void
+make_virtual_wrapper_comdat (tree fndecl, tree wrapdecl)
+{
+  const char *name = IDENTIFIER_POINTER (DECL_ASSEMBLER_NAME (fndecl));
+  char *nn = concat (name, ".contract_virtual", NULL);
+  SET_DECL_ASSEMBLER_NAME (wrapdecl, get_identifier (nn));
+  free (nn);
+  if (!TREE_PUBLIC (fndecl))
+    return;
+  TREE_PUBLIC (wrapdecl) = true;
+  DECL_EXTERNAL (wrapdecl) = false;
+  DECL_INTERFACE_KNOWN (wrapdecl) = true;
+  DECL_NOT_REALLY_EXTERN (wrapdecl) = true;
+  /* Still as readily inlined into a call as the internal wrapper.  */
+  DECL_DECLARED_INLINE_P (wrapdecl) = true;
+  DECL_VISIBILITY (wrapdecl) = DECL_VISIBILITY (fndecl);
+  DECL_VISIBILITY_SPECIFIED (wrapdecl) = DECL_VISIBILITY_SPECIFIED (fndecl);
+  comdat_linkage (wrapdecl);
+}
+
 /* Return the wrapper of FNDECL whose caller-semantic tuple is TUPLE,
    creating it (and recording TUPLE) if it does not yet exist.  */
 
@@ -5062,8 +5105,63 @@ get_or_create_contract_wrapper_function (tree fndecl, tree tuple)
       wrapdecl = build_contract_wrapper_function (fndecl);
       set_wrapper_for_tuple (fndecl, tuple, wrapdecl);
       set_wrapper_tuple (wrapdecl, tuple);
+      if (!tuple && p3097_virtual_wrapper_shared_p (fndecl))
+	make_virtual_wrapper_comdat (fndecl, wrapdecl);
     }
   return wrapdecl;
+}
+
+/* P3097: the thunk that a pointer to member function made from FN points
+   to, or NULL_TREE if it has the usual layout of a pointer to a virtual
+   function: for a virtual function with contract assertions, the wrapper
+   of a virtual call (define_one_contract_wrapper_func), which checks them
+   with their own semantics and dispatches, so that a call through the
+   pointer checks them, and is made, as a virtual call of FN is.  Not for a
+   C-variadic function, whose wrapper passes the variadic arguments on and
+   so has to be inlined, nor for an immediate function, which is only
+   called in constant evaluation (p3097_virtual_wrapper_shared_p).  The
+   thunk is created when the pointer to member is first made
+   (make_ptrmem_cst), so that it is defined with the other wrappers at the
+   end of the translation unit, and found again when the pointer is lowered
+   (expand_ptrmemfunc_cst), which for a variable's initializer is later.  */
+
+static GTY(()) hash_map<tree, tree, pch_traits> *pmf_thunks = nullptr;
+
+/* True once the contract wrappers have been emitted for the last time
+   (emit_contract_wrapper_func), after which a new one would never be
+   defined.  */
+
+static bool contract_wrappers_emitted;
+
+/* LOWERING is true if the thunk is wanted for a pointer to member being
+   lowered, which then points to it; false if one is being made, which may
+   never be.  */
+
+tree
+contract_pmf_thunk (tree fn, bool lowering)
+{
+  if (TREE_CODE (fn) != FUNCTION_DECL
+      || !p3097_virtual_wrapper_shared_p (fn)
+      || DECL_IMMEDIATE_FUNCTION_P (fn)
+      || !handle_caller_contracts_p (fn))
+    return NULL_TREE;
+  if (tree *thunk = hash_map_safe_get (pmf_thunks, fn))
+    return *thunk;
+  if (contract_wrappers_emitted)
+    {
+      /* Never: the pointers to member in variables' initializers, which
+	 are lowered last, had their thunks made before
+	 (request_pmf_thunks_for_variables).  A pointer lowered now would
+	 point to a thunk with no definition.  */
+      gcc_assert (!lowering);
+      return NULL_TREE;
+    }
+  tree thunk = get_or_create_contract_wrapper_function (fn, NULL_TREE);
+  if (!thunk || thunk == error_mark_node)
+    return NULL_TREE;
+  hash_map_maybe_create<hm_ggc> (pmf_thunks);
+  pmf_thunks->put (fn, thunk);
+  return thunk;
 }
 
 void
@@ -8231,9 +8329,44 @@ count_wrapper_pairs (void)
    possible additional instantiations should be considered.
    Once instantiations are complete, this will be called with done == true.  */
 
+/* cp_walk_tree callback for request_pmf_thunks_for_variables.  */
+
+static tree
+request_pmf_thunk_r (tree *tp, int *walk_subtrees, void *)
+{
+  if (TYPE_P (*tp))
+    *walk_subtrees = 0;
+  else if (TREE_CODE (*tp) == PTRMEM_CST
+	   && TREE_CODE (PTRMEM_CST_MEMBER (*tp)) == FUNCTION_DECL)
+    contract_pmf_thunk (PTRMEM_CST_MEMBER (*tp), /*lowering=*/false);
+  return NULL_TREE;
+}
+
+/* P3097: make the thunks the pointers to member in variables' initializers
+   point to (contract_pmf_thunk), so that they are defined with the other
+   wrappers.  Those initializers are lowered only after the wrappers have
+   been emitted (lower_var_init), and a pointer to a virtual function made
+   before its class was complete, when the function was not known to be
+   virtual, had none made for it.  */
+
+static void
+request_pmf_thunks_for_variables ()
+{
+  if (!flag_contracts_p3097 || flag_contracts_p4405)
+    return;
+  varpool_node *node;
+  FOR_EACH_VARIABLE (node)
+    if (tree init = DECL_INITIAL (node->decl))
+      if (init != error_mark_node)
+	cp_walk_tree_without_duplicates (&init, request_pmf_thunk_r, NULL);
+}
+
 bool
 emit_contract_wrapper_func (bool done)
 {
+  request_pmf_thunks_for_variables ();
+  if (done)
+    contract_wrappers_emitted = true;
   if (!decl_wrapper_fn || decl_wrapper_fn->is_empty ())
     return false;
   size_t start_pairs = count_wrapper_pairs ();

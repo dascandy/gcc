@@ -3898,6 +3898,19 @@ defines a feature-test macro, to a date of the form @code{YYYYMML}:
 C and Objective-C too (@pxref{C Dialect Options}).
 So is @option{-fcontracts-p4405}.
 
+With @option{-fcontracts-p3097}, a pointer to member function made from a
+virtual function with contract assertions points to a thunk that checks
+them, as a virtual call of the function does, and then dispatches, so that
+a call through the pointer checks them too, and is made as a virtual call
+is.  Such a pointer has the layout of a pointer to a non-virtual member
+function.  The thunk has vague linkage, so that pointers made from the
+same function in different translation units compare equal; GCC's
+conversion of such a pointer to a pointer to function
+(@option{-Wno-pmf-conversions}) also yields the thunk.  A pointer made from
+a C-variadic virtual function keeps the usual layout and checks only the
+contract assertions of the function it reaches.  This is not done with
+@option{-fcontracts-p4405}.
+
 Under @option{-fcontracts-p4451} without @option{-fcontracts-p3400}, the
 only assertion-control-specifier accepted after @code{pre}, @code{post} or
 @code{contract_assert} is @code{<terminating>}, which makes the assertion
