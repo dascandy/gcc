@@ -3612,12 +3612,17 @@ postcondition with captures, to a call through a function pointer, or with
 
 @item
 With @option{-fcontracts-p3097}, a function that overrides others, when
-called through one of them, checks when it returns the postconditions of
-the function the call named that the call assumes.  When a base class is
-found more than once in the overriding function's class and the contract
-assertions of its function name @code{this}, it does not check them yet.
-A call that names the overriding function itself, and a destructor, check
-none of this.
+called through one of them, assumes at entry the preconditions of the
+function the call named that their semantic enforces, which the call
+checked, and checks when it returns the postconditions of that function
+that the call assumes.  Where the overriding function widens the
+preconditions, its own checks of them can be removed.  When a base class
+is found more than once in the overriding function's class and the
+contract assertions of its function name @code{this}, the preconditions
+are assumed to hold for one of its subobjects, and the postconditions are
+checked for each subobject whose preconditions held at entry.  A call
+that names the overriding function itself, and a destructor, assume and
+check none of this.
 
 @item
 At the second entry point of a function (see
