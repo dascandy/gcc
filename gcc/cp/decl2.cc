@@ -2570,8 +2570,13 @@ mark_vtable_entries (tree decl, vec<tree> &consteval_vtables)
          takes care of that.  */
       input_location = DECL_SOURCE_LOCATION (fn);
       mark_used (fn);
-      /* -ffast-contracts: a static interface pointer entry.  */
-      contract_use_sip_entry (fn);
+      /* -ffast-contracts: a static interface pointer entry, which may yet
+	 become an immediate function.  */
+      if (contract_use_sip_entry (fn) && !consteval_seen)
+	{
+	  consteval_seen = true;
+	  consteval_vtables.safe_push (decl);
+	}
     }
 }
 
@@ -2584,6 +2589,11 @@ clear_consteval_vfns (vec<tree> &consteval_vtables)
     for (constructor_elt &elt : CONSTRUCTOR_ELTS (DECL_INITIAL (vtable)))
       {
 	tree fn = cp_get_fndecl_from_callee (elt.value, /*fold*/false);
+	/* A thunk of an immediate function, such as one of a static
+	   interface pointer entry that became one (contract_use_sip_entry),
+	   is never emitted either.  */
+	while (fn && DECL_THUNK_P (fn))
+	  fn = THUNK_TARGET (fn);
 	if (fn && DECL_IMMEDIATE_FUNCTION_P (fn))
 	  elt.value = build_zero_cst (vtable_entry_type);
       }

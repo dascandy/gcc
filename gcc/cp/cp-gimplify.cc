@@ -511,6 +511,11 @@ immediate_escalating_function_p (tree fn)
   if (DECL_IMMEDIATE_FUNCTION_P (fn))
     return false;
 
+  /* -ffast-contracts: a static interface pointer entry or per-SIP thunk,
+     which follows the function it calls (contract_sip_escalating_p).  */
+  if (contract_sip_escalating_p (fn))
+    return true;
+
   /* An immediate-escalating function is
       -- the call operator of a lambda that is not declared with the consteval
 	 specifier  */

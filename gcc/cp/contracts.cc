@@ -5594,19 +5594,39 @@ contract_sip_vtable_fn (tree fn, tree fn_original)
 /* FN, a function or a thunk, is referred to from a vtable being emitted
    (mark_vtable_entries).  If it is, or ends in, a SIP entry, define the
    entry in this translation unit, and mark the function it calls used, as
-   a vtable that referred to that function directly would.  */
+   a vtable that referred to that function directly would, and return true:
+   the entry becomes an immediate function if that function turns out to
+   be one (contract_sip_escalating_p), and its slot is then cleared, as
+   that function's would be (clear_consteval_vfns).  */
 
-void
+bool
 contract_use_sip_entry (tree fn)
 {
   while (DECL_THUNK_P (fn))
     fn = THUNK_TARGET (fn);
   tree target = contract_sip_entry_target (fn);
   if (!target)
-    return;
+    return false;
   mark_used (target);
   if (!DECL_INITIAL (fn) && !vec_member (fn, sip_entries_to_define))
     vec_safe_push (sip_entries_to_define, fn);
+  return true;
+}
+
+/* True if FN is a SIP entry or a per-SIP thunk.  Each is
+   immediate-escalating (immediate_escalating_function_p): it calls the
+   function F it is made for, which, if it is itself immediate-escalating,
+   may turn out to be an immediate function once its body is folded, after
+   F's vtable referred to the entry.  The entry and the thunks then become
+   immediate functions too, rather than taking the address of an immediate
+   function, and are never emitted; the vtable slot that referred to the
+   entry is cleared (clear_consteval_vfns), as F's would have been.  */
+
+bool
+contract_sip_escalating_p (tree fn)
+{
+  return (contract_sip_entry_target (fn)
+	  || hash_map_safe_get (sip_thunk_targets, fn));
 }
 
 static tree define_sip_thunks (tree);
