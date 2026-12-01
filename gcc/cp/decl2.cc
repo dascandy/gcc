@@ -2570,6 +2570,8 @@ mark_vtable_entries (tree decl, vec<tree> &consteval_vtables)
          takes care of that.  */
       input_location = DECL_SOURCE_LOCATION (fn);
       mark_used (fn);
+      /* -ffast-contracts: a static interface pointer entry.  */
+      contract_use_sip_entry (fn);
     }
 }
 

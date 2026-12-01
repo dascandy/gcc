@@ -4904,6 +4904,17 @@ mangle_decl (const tree decl)
   tree id;
   bool dep;
 
+  /* -ffast-contracts: a static interface pointer entry has the name of the
+     function it calls with ".sip" appended.  */
+  if (tree target = contract_sip_entry_target (decl))
+    {
+      const char *name = IDENTIFIER_POINTER (DECL_ASSEMBLER_NAME (target));
+      char *nn = concat (name, ".sip", NULL);
+      SET_DECL_ASSEMBLER_NAME (decl, get_identifier (nn));
+      free (nn);
+      return;
+    }
+
   /* Don't bother mangling uninstantiated templates.  */
   ++processing_template_decl;
   if (TREE_CODE (decl) == TYPE_DECL)
@@ -5254,7 +5265,12 @@ mangle_thunk (tree fn_decl, const int this_adjusting, tree fixed_offset,
   tree result;
 
   if (abi_version_at_least (11))
-    maybe_check_abi_tags (fn_decl, thunk, 11);
+    {
+      /* -ffast-contracts: those of the function a static interface pointer
+	 entry calls.  */
+      tree tagged = contract_sip_entry_target (fn_decl);
+      maybe_check_abi_tags (tagged ? tagged : fn_decl, thunk, 11);
+    }
 
   start_mangling (fn_decl);
 
@@ -5284,10 +5300,23 @@ mangle_thunk (tree fn_decl, const int this_adjusting, tree fixed_offset,
       fn_decl = THUNK_TARGET (fn_decl);
     }
 
+  /* -ffast-contracts: a thunk of a static interface pointer entry has the
+     name of the same thunk of the function the entry calls with ".sip"
+     appended.  */
+  tree sip_target = contract_sip_entry_target (fn_decl);
+  if (sip_target)
+    fn_decl = sip_target;
+
   /* Scoped name.  */
   write_encoding (fn_decl);
 
   result = finish_mangling_get_identifier ();
+  if (sip_target)
+    {
+      char *nn = concat (IDENTIFIER_POINTER (result), ".sip", NULL);
+      result = get_identifier (nn);
+      free (nn);
+    }
   if (DEBUG_MANGLE)
     fprintf (stderr, "mangle_thunk = %s\n\n", IDENTIFIER_POINTER (result));
   return result;

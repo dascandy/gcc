@@ -3626,6 +3626,13 @@ virtual function otherwise uses the static chain register, so this does
 not change how code compiled without @option{-ffast-contracts} calls or is
 called.
 
+A vtable slot of a function that overrides a function with contracts
+holds, instead of the function, an entry that reads the static interface
+pointer and, for now, calls the function.  The entry is named after the
+function's assembler name with @samp{.sip} appended, and the thunks that
+adjust @code{this} for an entry after the function's with @samp{.sip}
+appended; all have hidden visibility and vague linkage.
+
 With @option{-fcontracts-p3097}, a pointer to member function made from a
 virtual function points to a thunk that checks the function's
 preconditions, as a virtual call does, and then dispatches, so that a call

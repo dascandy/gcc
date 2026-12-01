@@ -4854,6 +4854,16 @@ cxx_eval_call_expression (const constexpr_ctx *ctx, tree t,
   if (DECL_THUNK_P (fun))
     return cxx_eval_thunk_call (ctx, t, fun, lval, non_constant_p, overflow_p,
 				jump_target);
+  /* -ffast-contracts: a vtable slot holds the static interface pointer
+     entry of the function, which calls the function.  */
+  if (tree target = contract_sip_entry_target (fun))
+    {
+      tree new_call = copy_node (t);
+      CALL_EXPR_FN (new_call) = target;
+      return cxx_eval_constant_expression (ctx, new_call, lval,
+					   non_constant_p, overflow_p,
+					   jump_target);
+    }
   if (metafunction_p (fun))
     {
       /* To be able to evaluate a metafunction, we may have to instantiate

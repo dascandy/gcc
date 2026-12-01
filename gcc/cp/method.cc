@@ -106,6 +106,9 @@ make_thunk (tree function, bool this_adjusting,
   DECL_LANG_SPECIFIC (thunk) = DECL_LANG_SPECIFIC (function);
   cxx_dup_lang_specific_decl (thunk);
   DECL_VIRTUAL_P (thunk) = true;
+  /* A thunk of a function that takes a static chain passes it on
+     (expand_thunk).  */
+  DECL_STATIC_CHAIN (thunk) = DECL_STATIC_CHAIN (function);
   SET_DECL_THUNKS (thunk, NULL_TREE);
 
   DECL_CONTEXT (thunk) = DECL_CONTEXT (function);
@@ -297,7 +300,10 @@ use_thunk (tree thunk_fndecl, bool emit_p)
   if (!emit_p)
     return;
 
-  if (TARGET_USE_LOCAL_THUNK_ALIAS_P (function))
+  /* Not for a function that takes a static chain, which the thunk passes
+     on (expand_thunk) to the function itself.  */
+  if (TARGET_USE_LOCAL_THUNK_ALIAS_P (function)
+      && !DECL_STATIC_CHAIN (function))
    alias = make_alias_for_thunk (function);
   else
    alias = function;

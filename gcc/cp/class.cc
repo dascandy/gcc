@@ -10759,6 +10759,8 @@ build_vtbl_initializer (tree binfo,
 	    }
 	  else
 	    {
+	      /* -ffast-contracts: the static interface pointer entry.  */
+	      fn = contract_sip_vtable_fn (fn, fn_original);
 	      if (!integer_zerop (delta) || vcall_index)
 		{
 		  fn = make_thunk (fn, /*this_adjusting=*/1,

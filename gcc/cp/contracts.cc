@@ -4954,15 +4954,19 @@ copy_forwarded_parm (tree p, tree decl)
   return copy;
 }
 
+static bool sip_forwarding_function_p (tree);
+
 /* True if FN, a function, passes its parameters on as a thunk does
-   (build_thunk_like_call): if it is a contract wrapper.  Its call does not
-   copy a parameter passed by invisible reference, but passes the
-   reference on (cp_genericize_r).  */
+   (build_thunk_like_call): if it is a contract wrapper, or a function that
+   a virtual call reaches by way of its static interface pointer
+   (sip_forwarding_function_p).  Its call does not copy a parameter passed
+   by invisible reference, but passes the reference on (cp_genericize_r).  */
 
 bool
 contract_forwarding_function_p (tree fn)
 {
-  return DECL_LANG_SPECIFIC (fn) && DECL_CONTRACT_WRAPPER (fn);
+  return ((DECL_LANG_SPECIFIC (fn) && DECL_CONTRACT_WRAPPER (fn))
+	  || sip_forwarding_function_p (fn));
 }
 
 /* Build a declaration for the contract wrapper of a caller FNDECL.
@@ -5217,6 +5221,8 @@ contract_pmf_thunk (tree fn, bool lowering)
   return thunk;
 }
 
+static tree build_thunk_like_call (tree, int, tree *);
+
 /* Static interface pointers (-ffast-contracts with P3097).
 
    A call through a vtable passes, in the static chain, the static interface
@@ -5329,6 +5335,303 @@ contract_maybe_add_sip (tree call)
   CALL_EXPR_STATIC_CHAIN (call)
     = (contract_sip_passed_p (named) ? build_contract_sip (named)
        : null_pointer_node);
+}
+
+/* SIP entries (-ffast-contracts with P3097).
+
+   A function F that overrides a function whose virtual calls pass its SIP
+   (contract_sip_passed_p) is reached through a vtable by way of its SIP
+   entry (contract_sip_entry), which every vtable slot that would call F
+   calls instead.  The entry takes the SIP in the static chain and, for
+   now, calls F.
+   Any other function is reached directly: it ignores the static chain.
+   Whether F has an entry depends only on the declarations of F and of the
+   functions it overrides, which every translation unit agrees on, as the
+   contents of a vtable must.
+
+   The entry has F's type, without its exception specification, which may
+   still be deferred and which nothing needs: the front end never calls an
+   entry by name.  It has vague linkage under F's assembler name with
+   ".sip" appended (mangle_decl), or internal linkage if F has; as do the
+   thunks that adjust `this' for it, named after F's with ".sip" appended
+   (mangle_thunk), which forward the static chain.  The entry and its
+   thunks are hidden, since a call through a lazily bound PLT entry loses
+   the static chain: each shared object calls its own copy.  */
+
+/* F -> its SIP entry, and the SIP entry -> F.  */
+
+static GTY(()) hash_map<tree, tree, pch_traits> *sip_entries;
+static GTY(()) hash_map<tree, tree, pch_traits> *sip_targets;
+
+/* The SIP entries referred to from a vtable this translation unit emits,
+   to be defined (emit_sip_entries).  */
+
+static GTY(()) vec<tree, va_gc> *sip_entries_to_define;
+
+static void collect_overridden_functions (tree, tree, tree, vec<tree> &,
+					  vec<tree> &);
+
+/* True if FN, a virtual function, is reached through a vtable by way of
+   its SIP entry: if it overrides a function whose virtual calls pass its
+   SIP.  Not a destructor, nor a C-variadic or an immediate function.  */
+
+static bool
+contract_sip_entry_p (tree fn)
+{
+  if (TREE_CODE (fn) != FUNCTION_DECL
+      || !fast_contracts_virtual_p (fn)
+      || DECL_THUNK_P (fn)
+      || DECL_DESTRUCTOR_P (fn)
+      || DECL_IMMEDIATE_FUNCTION_P (fn)
+      || stdarg_p (TREE_TYPE (fn))
+      || contract_sip_entry_target (fn))
+    return false;
+  auto_vec<tree> bases, binfos;
+  tree ctx = DECL_CONTEXT (fn);
+  collect_overridden_functions (ctx, TYPE_BINFO (ctx), fn, bases, binfos);
+  for (tree base : bases)
+    if (contract_sip_passed_p (base))
+      return true;
+  return false;
+}
+
+/* Give DECL, the SIP entry of FN or one of FN's per-SIP thunks, hidden
+   vague linkage, or internal linkage if FN has it.  */
+
+static void
+set_sip_linkage (tree decl, tree fn)
+{
+  DECL_EXTERNAL (decl) = false;
+  DECL_INTERFACE_KNOWN (decl) = true;
+  if (TREE_PUBLIC (fn))
+    {
+      TREE_PUBLIC (decl) = true;
+      DECL_NOT_REALLY_EXTERN (decl) = true;
+      DECL_VISIBILITY (decl) = VISIBILITY_HIDDEN;
+      DECL_VISIBILITY_SPECIFIED (decl) = true;
+      comdat_linkage (decl);
+    }
+  else
+    TREE_PUBLIC (decl) = false;
+}
+
+/* If ENTRY is the SIP entry of a function, that function, else
+   NULL_TREE.  */
+
+tree
+contract_sip_entry_target (tree entry)
+{
+  if (TREE_CODE (entry) != FUNCTION_DECL)
+    return NULL_TREE;
+  tree *fn = hash_map_safe_get (sip_targets, entry);
+  return fn ? *fn : NULL_TREE;
+}
+
+/* True if FN is a function that a virtual call reaches by way of its
+   static interface pointer, which passes its parameters on as a thunk does
+   (contract_forwarding_function_p).  */
+
+static bool
+sip_forwarding_function_p (tree fn)
+{
+  return contract_sip_entry_target (fn) != NULL_TREE;
+}
+
+/* The SIP entry of FN, a function for which contract_sip_entry_p holds.  */
+
+static tree
+contract_sip_entry (tree fn)
+{
+  if (tree *entry = hash_map_safe_get (sip_entries, fn))
+    return *entry;
+
+  location_t loc = DECL_SOURCE_LOCATION (fn);
+  char *nn = concat (IDENTIFIER_POINTER (DECL_NAME (fn)), ".sip", NULL);
+  tree entry = build_lang_decl_loc (loc, FUNCTION_DECL, get_identifier (nn),
+				    build_exception_variant (TREE_TYPE (fn),
+							     NULL_TREE));
+  free (nn);
+  DECL_CONTEXT (entry) = DECL_CONTEXT (fn);
+  /* Artificial as FN is: speculative devirtualization, which the entry is
+     the target of, leaves artificial functions alone (c++/58678).  */
+  DECL_ARTIFICIAL (entry) = DECL_ARTIFICIAL (fn);
+  DECL_IGNORED_P (entry) = true;
+  /* Like a thunk: it appears in vtables, and its thunks are emitted with
+     it (emit_associated_thunks).  */
+  DECL_VIRTUAL_P (entry) = true;
+  DECL_STATIC_CHAIN (entry) = true;
+  TREE_THIS_VOLATILE (entry) = TREE_THIS_VOLATILE (fn);
+  TREE_READONLY (entry) = TREE_READONLY (fn);
+  DECL_INITIAL (entry) = NULL_TREE;
+  DECL_RESULT (entry) = NULL_TREE;
+  tree *last = &DECL_ARGUMENTS (entry);
+  for (tree p = DECL_ARGUMENTS (fn); p; p = DECL_CHAIN (p))
+    {
+      *last = copy_forwarded_parm (p, entry);
+      last = &DECL_CHAIN (*last);
+    }
+  set_sip_linkage (entry, fn);
+
+  hash_map_maybe_create<hm_ggc> (sip_entries);
+  hash_map_maybe_create<hm_ggc> (sip_targets);
+  sip_entries->put (fn, entry);
+  sip_targets->put (entry, fn);
+  return entry;
+}
+
+/* FN is the function a slot of a vtable being built calls, a function or
+   a thunk, and FN_ORIGINAL the function it calls in the end
+   (build_vtbl_initializer).  Return what the slot holds instead: if
+   FN_ORIGINAL has a SIP entry, the entry, or for a covariant thunk, the
+   same thunk of the entry.  A this-adjusting thunk is made after this, to
+   what this returns.  */
+
+tree
+contract_sip_vtable_fn (tree fn, tree fn_original)
+{
+  if (!contract_sip_entry_p (fn_original))
+    return fn;
+  if (!DECL_THUNK_P (fn))
+    return contract_sip_entry (fn);
+  gcc_checking_assert (DECL_RESULT_THUNK_P (fn)
+		       && THUNK_TARGET (fn) == fn_original);
+  tree thunk = make_thunk (contract_sip_entry (fn_original),
+			   /*this_adjusting=*/false,
+			   ssize_int (THUNK_FIXED_OFFSET (fn)),
+			   THUNK_VIRTUAL_OFFSET (fn));
+  if (!DECL_NAME (thunk))
+    finish_thunk (thunk);
+  if (THUNK_ALIAS (thunk))
+    thunk = THUNK_ALIAS (thunk);
+  return thunk;
+}
+
+/* FN, a function or a thunk, is referred to from a vtable being emitted
+   (mark_vtable_entries).  If it is, or ends in, a SIP entry, define the
+   entry in this translation unit, and mark the function it calls used, as
+   a vtable that referred to that function directly would.  */
+
+void
+contract_use_sip_entry (tree fn)
+{
+  while (DECL_THUNK_P (fn))
+    fn = THUNK_TARGET (fn);
+  tree target = contract_sip_entry_target (fn);
+  if (!target)
+    return;
+  mark_used (target);
+  if (!DECL_INITIAL (fn) && !vec_member (fn, sip_entries_to_define))
+    vec_safe_push (sip_entries_to_define, fn);
+}
+
+/* Define ENTRY, the SIP entry of a function F: call F with the arguments
+   forwarded as a thunk forwards them.  */
+
+static void
+define_sip_entry (tree entry)
+{
+  if (DECL_INITIAL (entry) && DECL_INITIAL (entry) != error_mark_node)
+    return;
+  tree fn = contract_sip_entry_target (entry);
+  mark_used (fn);
+
+  /* As for a contract wrapper (define_one_contract_wrapper_func): the body
+     returns the call, which is never reached for a noreturn function.  */
+  bool noreturn_p = TREE_THIS_VOLATILE (entry);
+  TREE_THIS_VOLATILE (entry) = false;
+
+  start_preparsed_function (entry, /*attrs=*/NULL_TREE,
+			    SF_DEFAULT | SF_PRE_PARSED);
+  tree body = begin_function_body ();
+  tree compound_stmt = begin_compound_stmt (BCS_FN_BODY);
+
+  /* The incoming static chain, as tree-nested.cc and expand_thunk make
+     it.  */
+  tree sip = build_decl (DECL_SOURCE_LOCATION (entry), PARM_DECL,
+			 get_identifier ("__sip"), const_ptr_type_node);
+  DECL_ARTIFICIAL (sip) = true;
+  DECL_IGNORED_P (sip) = true;
+  TREE_USED (sip) = true;
+  TREE_READONLY (sip) = true;
+  DECL_CONTEXT (sip) = entry;
+  DECL_ARG_TYPE (sip) = const_ptr_type_node;
+  cfun->static_chain_decl = sip;
+
+  releasing_vec args;
+  for (tree p = DECL_ARGUMENTS (entry); p; p = DECL_CHAIN (p))
+    vec_safe_push (args, p);
+
+  tree call
+    = convert_from_reference (build_thunk_like_call (fn, args->length (),
+						     args->address ()));
+  finish_return_stmt (call);
+
+  finish_compound_stmt (compound_stmt);
+  finish_function_body (body);
+  tree done = finish_function (/*inline_p=*/false);
+  TREE_THIS_VOLATILE (entry) = noreturn_p;
+  expand_or_defer_fn (done);
+}
+
+/* True if the SIP entry of FN may be defined in a translation unit that
+   emits no vtable referring to it, where the call of FN that defining it
+   makes must not do more than refer to FN: if FN is defined, or is a
+   function with external linkage that the user declared and that is not
+   inline, nor a template instantiation other than an explicit one, whose
+   types are complete.  Not, for example, a defaulted function, which the
+   call would define, or delete; an implicit template instantiation, which
+   it would instantiate; or an inline function never defined.  */
+
+static bool
+sip_entry_definable_p (tree fn)
+{
+  if (DECL_INITIAL (fn))
+    return true;
+  tree origin = DECL_ORIGIN (fn);
+  if (DECL_TEMPLATE_INSTANTIATION (origin))
+    return DECL_EXPLICIT_INSTANTIATION (origin);
+  if (!TREE_PUBLIC (origin)
+      || DECL_DECLARED_INLINE_P (origin)
+      || DECL_ARTIFICIAL (origin)
+      || DECL_DEFAULTED_FN (origin)
+      || DECL_MAYBE_DELETED (origin)
+      || DECL_DELETED_FN (origin))
+    return false;
+  if (!COMPLETE_OR_VOID_TYPE_P (TREE_TYPE (TREE_TYPE (fn))))
+    return false;
+  for (tree p = FUNCTION_FIRST_USER_PARM (fn); p; p = DECL_CHAIN (p))
+    if (!COMPLETE_TYPE_P (TREE_TYPE (p)))
+      return false;
+  return true;
+}
+
+/* Define the SIP entries the vtables emitted so far refer to, and unless
+   DONE, every other one made so far that may be (sip_entry_definable_p):
+   a call that devirtualization makes from a vtable that another
+   translation unit emits, or of a speculative target, calls the entry,
+   which it can only inline or speculate on if it is defined, and which it
+   must not refer to unless it is (PR20991), all the more as it is hidden.
+   An entry nothing calls is not emitted.  Return true if there were
+   any.  */
+
+static bool
+emit_sip_entries (bool done)
+{
+  if (!done && sip_entries)
+    for (auto it = sip_entries->begin (); it != sip_entries->end (); ++it)
+      {
+	tree fn = (*it).first;
+	tree entry = (*it).second;
+	if (!DECL_INITIAL (entry)
+	    && sip_entry_definable_p (fn)
+	    && !vec_member (entry, sip_entries_to_define))
+	  vec_safe_push (sip_entries_to_define, entry);
+      }
+  if (vec_safe_is_empty (sip_entries_to_define))
+    return false;
+  while (!vec_safe_is_empty (sip_entries_to_define))
+    define_sip_entry (sip_entries_to_define->pop ());
+  return true;
 }
 
 void
@@ -8813,11 +9116,13 @@ emit_contract_wrapper_func (bool done)
   request_pmf_thunks_for_variables ();
   if (done)
     contract_wrappers_emitted = true;
+  bool more = emit_sip_entries (done);
+  gcc_checking_assert (!done || !more);
   if (!decl_wrapper_fn || decl_wrapper_fn->is_empty ())
-    return false;
+    return more;
   size_t start_pairs = count_wrapper_pairs ();
   decl_wrapper_fn->traverse<void *, define_contract_wrapper_func>(NULL);
-  bool more = count_wrapper_pairs () > start_pairs;
+  more |= count_wrapper_pairs () > start_pairs;
   if (done)
     decl_wrapper_fn->empty ();
   gcc_checking_assert (!done || !more);
