@@ -4855,7 +4855,11 @@ cxx_eval_call_expression (const constexpr_ctx *ctx, tree t,
     return cxx_eval_thunk_call (ctx, t, fun, lval, non_constant_p, overflow_p,
 				jump_target);
   /* -ffast-contracts: a vtable slot holds the static interface pointer
-     entry of the function, which calls the function.  */
+     entry of the function, which calls the function.  It is called
+     directly, bypassing the per-SIP thunks the entry dispatches to: the
+     wrapper of the virtual call checks, in constant evaluation, the
+     postconditions those thunks check at run time
+     (define_one_contract_wrapper_func).  */
   if (tree target = contract_sip_entry_target (fun))
     {
       tree new_call = copy_node (t);

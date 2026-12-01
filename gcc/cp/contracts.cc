@@ -9052,7 +9052,11 @@ define_one_contract_wrapper_func (tree fndecl, tree wrapdecl)
      With every postcondition copied, the copies are at the positions of
      the originals.  Constant evaluation leaves the postcondition to the
      callee, except in a virtual call's wrapper, which keeps checking it
-     there.  */
+     there: constant evaluation calls the final overrider directly, not by
+     way of its SIP entry (cxx_eval_call_expression), so no per-SIP thunk
+     checks it in its stead.  The wrapper's constexpr semantic must stay
+     the original's, or a postcondition a virtual call names would go
+     unchecked in constant evaluation (fast-contracts-sip-constexpr-post.C).  */
   if (flag_fast_contracts && check_post && wrap_specs
       && !contract_any_deferred_p (wrap_specs))
     {
@@ -9070,6 +9074,7 @@ define_one_contract_wrapper_func (tree fndecl, tree wrapdecl)
 	  tree copy = TREE_VEC_ELT (wrap_specs, position);
 	  CONTRACT_EVALUATION_SEMANTIC (copy)
 	    = build_int_cst (uint16_type_node, CES_ASSUME);
+	  /* Not for a virtual call; see above.  */
 	  if (!is_virtual)
 	    CONTRACT_CONSTEXPR_EVALUATION_SEMANTIC (copy)
 	      = build_int_cst (uint16_type_node, CES_IGNORE);
