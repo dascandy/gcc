@@ -5190,11 +5190,16 @@ tree
 contract_pmf_thunk (tree fn, bool lowering)
 {
   if (TREE_CODE (fn) != FUNCTION_DECL
-      || !p3097_virtual_wrapper_shared_p (fn)
-      || !handle_caller_contracts_p (fn))
+      || !p3097_virtual_wrapper_shared_p (fn))
     return NULL_TREE;
   if (tree *thunk = hash_map_safe_get (pmf_thunks, fn))
     return *thunk;
+  /* -ffast-contracts: for every virtual function, with contract
+     assertions or not, so that every call through a pointer to a virtual
+     member function is made by the wrapper of a virtual call.  */
+  if (!(fast_contracts_virtual_p (fn) && !processing_template_decl)
+      && !handle_caller_contracts_p (fn))
+    return NULL_TREE;
   if (contract_wrappers_emitted && !DECL_IMMEDIATE_FUNCTION_P (fn))
     {
       /* Never: the pointers to member in variables' initializers, which
