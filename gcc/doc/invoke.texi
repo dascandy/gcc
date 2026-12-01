@@ -3604,8 +3604,20 @@ applies to postconditions that the function itself enforces (with
 assumes, with an evaluation semantic chosen at compile time.  A virtual
 call (@option{-fcontracts-p3097}) likewise assumes, rather than checks,
 the postconditions of the function it names that their semantic enforces
-or assumes.  It does not apply to a postcondition with captures, to a call
-through a function pointer, or with @option{-fcontracts-p4405}.
+or assumes, and that the function the call reaches checks (see below):
+not one of a C-variadic function, nor, except for a destructor, one whose
+predicate makes a temporary or contains a lambda.  It does not apply to a
+postcondition with captures, to a call through a function pointer, or with
+@option{-fcontracts-p4405}.
+
+@item
+With @option{-fcontracts-p3097}, a function that overrides others, when
+called through one of them, checks when it returns the postconditions of
+the function the call named that the call assumes.  When a base class is
+found more than once in the overriding function's class and the contract
+assertions of its function name @code{this}, it does not check them yet.
+A call that names the overriding function itself, and a destructor, check
+none of this.
 
 @item
 At the second entry point of a function (see
@@ -3628,10 +3640,17 @@ called.
 
 A vtable slot of a function that overrides a function with contracts
 holds, instead of the function, an entry that reads the static interface
-pointer and, for now, calls the function.  The entry is named after the
-function's assembler name with @samp{.sip} appended, and the thunks that
-adjust @code{this} for an entry after the function's with @samp{.sip}
-appended; all have hidden visibility and vague linkage.
+pointer, and calls, for the function the call named, a thunk that makes
+the assumptions and checks described above around the call of the
+function; for any other static interface pointer, zero included, it calls
+the function.  The entry is named after the function's assembler name with
+@samp{.sip} appended, a thunk with @samp{.sip.} and the assembler name of
+the function it is for appended, and the thunks that adjust @code{this}
+for an entry after the function's with @samp{.sip} appended; all have
+hidden visibility and vague linkage.  Code compiled without
+@option{-ffast-contracts} that calls such a function through a vtable
+leaves the static chain register as it is, which the entry may take for
+the static interface pointer of the function the call named.
 
 With @option{-fcontracts-p3097}, a pointer to member function made from a
 virtual function points to a thunk that checks the function's

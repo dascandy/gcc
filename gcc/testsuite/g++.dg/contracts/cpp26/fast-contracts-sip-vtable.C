@@ -27,3 +27,5 @@ D *make () { return new D; }
 // { dg-final { scan-assembler {\t\.hidden\t_ZN1D1fEi\.sip\n} } }
 // { dg-final { scan-assembler {\t\.hidden\t_ZThn8_N1D1gEi\.sip\n} } }
 // { dg-final { scan-assembler {\t\.section\t\.text\._ZN1D1gEi\.sip,"axG",@progbits,_ZN1D1gEi\.sip,comdat\n} } }
+// The entry of D::g dispatches on C::g's static interface pointer.
+// { dg-final { scan-assembler {\n_ZN1D1gEi\.sip:\n(?:(?!\t\.size)[^\n]*\n)*?\tcmpq\t\$_ZTV1C\+16, %r10\n} } }

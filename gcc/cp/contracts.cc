@@ -5143,6 +5143,69 @@ fast_contracts_virtual_p (tree fn)
 	  && !flag_contracts_p4405 && DECL_VIRTUAL_P (fn));
 }
 
+/* cp_walk_tree callback for fast_contracts_transferable_p: stop at what a
+   predicate of an overridden function cannot be rewritten with in the
+   function that overrides it (override_remap_r), DATA being the contract
+   and its function.  */
+
+static tree
+fast_contracts_transferable_r (tree *tp, int *walk_subtrees, void *data)
+{
+  tree contract = ((tree *) data)[0];
+  tree fn = ((tree *) data)[1];
+  tree t = *tp;
+  if (TYPE_P (t))
+    {
+      *walk_subtrees = 0;
+      return NULL_TREE;
+    }
+  switch (TREE_CODE (t))
+    {
+    case SAVE_EXPR:
+    case TARGET_EXPR:
+    case AGGR_INIT_EXPR:
+    case BIND_EXPR:
+    case STATEMENT_LIST:
+    case DECL_EXPR:
+    case STMT_EXPR:
+    case LAMBDA_EXPR:
+      return t;
+    case PARM_DECL:
+      *walk_subtrees = 0;
+      if (is_this_parameter (t)
+	  || (POSTCONDITION_P (contract)
+	      && t == POSTCONDITION_IDENTIFIER (contract)))
+	return NULL_TREE;
+      for (tree parm = FUNCTION_FIRST_USER_PARM (fn); parm;
+	   parm = DECL_CHAIN (parm))
+	if (parm == t)
+	  return NULL_TREE;
+      return t;
+    default:
+      return NULL_TREE;
+    }
+}
+
+/* -ffast-contracts with P3097: true if the predicate of CONTRACT, a
+   contract of the virtual function FN, can be evaluated in a per-SIP thunk
+   of a function that overrides FN, in its terms (sip_thunk_rewrite).  */
+
+static bool
+fast_contracts_transferable_p (tree contract, tree fn)
+{
+  tree cond = CONTRACT_CONDITION (contract);
+  if (cond == error_mark_node || CONTRACT_CONDITION_DEFERRED_P (contract))
+    return false;
+  if (POSTCONDITION_P (contract))
+    if (tree r = POSTCONDITION_IDENTIFIER (contract))
+      if (DECL_P (r) && TREE_ADDRESSABLE (r))
+	return false;
+  tree data[2] = { contract, fn };
+  return !cp_walk_tree_without_duplicates (&cond,
+					   fast_contracts_transferable_r,
+					   data);
+}
+
 /* Return the wrapper of FNDECL whose caller-semantic tuple is TUPLE,
    creating it (and recording TUPLE) if it does not yet exist.  */
 
@@ -5342,8 +5405,8 @@ contract_maybe_add_sip (tree call)
    A function F that overrides a function whose virtual calls pass its SIP
    (contract_sip_passed_p) is reached through a vtable by way of its SIP
    entry (contract_sip_entry), which every vtable slot that would call F
-   calls instead.  The entry takes the SIP in the static chain and, for
-   now, calls F.
+   calls instead.  The entry takes the SIP in the static chain and
+   dispatches on it to F's per-SIP thunks (define_sip_thunks), or to F.
    Any other function is reached directly: it ignores the static chain.
    Whether F has an entry depends only on the declarations of F and of the
    functions it overrides, which every translation unit agrees on, as the
@@ -5362,6 +5425,10 @@ contract_maybe_add_sip (tree call)
 
 static GTY(()) hash_map<tree, tree, pch_traits> *sip_entries;
 static GTY(()) hash_map<tree, tree, pch_traits> *sip_targets;
+
+/* A per-SIP thunk -> the function it is a thunk of (define_sip_thunks).  */
+
+static GTY(()) hash_map<tree, tree, pch_traits> *sip_thunk_targets;
 
 /* The SIP entries referred to from a vtable this translation unit emits,
    to be defined (emit_sip_entries).  */
@@ -5434,7 +5501,8 @@ contract_sip_entry_target (tree entry)
 static bool
 sip_forwarding_function_p (tree fn)
 {
-  return contract_sip_entry_target (fn) != NULL_TREE;
+  return (contract_sip_entry_target (fn)
+	  || hash_map_safe_get (sip_thunk_targets, fn));
 }
 
 /* The SIP entry of FN, a function for which contract_sip_entry_p holds.  */
@@ -5524,8 +5592,15 @@ contract_use_sip_entry (tree fn)
     vec_safe_push (sip_entries_to_define, fn);
 }
 
-/* Define ENTRY, the SIP entry of a function F: call F with the arguments
-   forwarded as a thunk forwards them.  */
+static tree define_sip_thunks (tree);
+
+/* Define ENTRY, the SIP entry of a function F: dispatch on the SIP in the
+   static chain to F's per-SIP thunk for the function the call named
+   (define_sip_thunks), and for any other SIP, zero included, to F, with
+   the arguments forwarded as a thunk forwards them.  The dispatch table is
+   a chain of comparisons of the SIP with the SIP each thunk is for, so
+   that a call of the entry with a known SIP, devirtualized and inlined,
+   folds to the call of the thunk.  */
 
 static void
 define_sip_entry (tree entry)
@@ -5534,6 +5609,8 @@ define_sip_entry (tree entry)
     return;
   tree fn = contract_sip_entry_target (entry);
   mark_used (fn);
+  /* Before ENTRY's definition starts: they are functions of their own.  */
+  tree thunks = define_sip_thunks (fn);
 
   /* As for a contract wrapper (define_one_contract_wrapper_func): the body
      returns the call, which is never reached for a noreturn function.  */
@@ -5560,6 +5637,19 @@ define_sip_entry (tree entry)
   releasing_vec args;
   for (tree p = DECL_ARGUMENTS (entry); p; p = DECL_CHAIN (p))
     vec_safe_push (args, p);
+
+  for (tree t = thunks; t; t = TREE_CHAIN (t))
+    {
+      tree cond = build2 (EQ_EXPR, boolean_type_node, sip,
+			  build_contract_sip (TREE_PURPOSE (t)));
+      tree if_stmt = begin_if_stmt ();
+      finish_if_stmt_cond (cond, if_stmt);
+      tree call = build_thunk_like_call (TREE_VALUE (t), args->length (),
+					 args->address ());
+      finish_return_stmt (convert_from_reference (call));
+      finish_then_clause (if_stmt);
+      finish_if_stmt (if_stmt);
+    }
 
   tree call
     = convert_from_reference (build_thunk_like_call (fn, args->length (),
@@ -8798,6 +8888,28 @@ fast_contracts_assumed_post_p (tree contract, tree fndecl)
     }
 }
 
+/* -ffast-contracts with P3097: true if the function that a virtual call of
+   FNDECL dispatches to checks FNDECL's postcondition CONTRACT, which the
+   call can then assume rather than check.  That is FNDECL itself, if it
+   is the final overrider, and otherwise the per-SIP thunk of the final
+   overrider for FNDECL (define_sip_thunks), which can only check a
+   predicate that it can rewrite in the final overrider's terms, and which
+   a call only reaches if it passes FNDECL's SIP (contract_sip_passed_p).
+   A destructor's postconditions are checked by the destructor itself,
+   which the destructor of a class derived from its own destroys its base
+   subobject with.  */
+
+static bool
+fast_contracts_virtual_assumed_post_p (tree contract, tree fndecl)
+{
+  if (!fast_contracts_assumed_post_p (contract, fndecl))
+    return false;
+  if (DECL_DESTRUCTOR_P (fndecl))
+    return fast_contracts_virtual_p (fndecl);
+  return (contract_sip_passed_p (fndecl)
+	  && fast_contracts_transferable_p (contract, fndecl));
+}
+
 /* -ffast-contracts: true if WRAPDECL, a caller-side contract wrapper of
    FNDECL that is not for a virtual call, assumes the postcondition at
    POSITION of FNDECL's contracts, CONTRACT, after the call: the wrapper does
@@ -8898,12 +9010,12 @@ define_one_contract_wrapper_func (tree fndecl, tree wrapdecl)
      postcondition that it does not check and the callee does; see
      wrapper_assumes_post_p.  The wrapper of a virtual call, which would
      check the postconditions of the function it names with their own
-     semantics (P3097), assumes those that semantic enforces or assumes
-     instead: under -ffast-contracts, the function that the call
-     dispatches to checks them.  With every postcondition copied, the
-     copies are at the positions of the originals.  Constant evaluation
-     leaves the postcondition to the callee, except in a virtual call's
-     wrapper, which keeps checking it there.  */
+     semantics (P3097), assumes those that the function the call
+     dispatches to checks instead (fast_contracts_virtual_assumed_post_p).
+     With every postcondition copied, the copies are at the positions of
+     the originals.  Constant evaluation leaves the postcondition to the
+     callee, except in a virtual call's wrapper, which keeps checking it
+     there.  */
   if (flag_fast_contracts && check_post && wrap_specs
       && !contract_any_deferred_p (wrap_specs))
     {
@@ -8914,9 +9026,8 @@ define_one_contract_wrapper_func (tree fndecl, tree wrapdecl)
 	{
 	  tree contract = TREE_VEC_ELT (specs, position);
 	  if (is_virtual
-	      ? (!fast_contracts_virtual_p (DECL_ORIGIN (fndecl))
-		 || !fast_contracts_assumed_post_p (contract,
-						    DECL_ORIGIN (fndecl)))
+	      ? !fast_contracts_virtual_assumed_post_p (contract,
+							DECL_ORIGIN (fndecl))
 	      : !wrapper_assumes_post_p (wrapdecl, fndecl, position, contract))
 	    continue;
 	  tree copy = TREE_VEC_ELT (wrap_specs, position);
@@ -16186,6 +16297,289 @@ map_override_parms (tree base, tree fndecl, hash_map<tree, tree> &parms)
 	 dp = FUNCTION_FIRST_USER_PARM (fndecl);
        bp && dp; bp = DECL_CHAIN (bp), dp = DECL_CHAIN (dp))
     parms.put (bp, dp);
+}
+
+/* Per-SIP thunks (-ffast-contracts with P3097).
+
+   The SIP entry of a function F dispatches on the SIP (define_sip_entry).
+   For each function B::f that F overrides whose contracts give it
+   something to do, B::f's SIP -- the call named B::f -- calls F's per-SIP
+   thunk for B::f, which calls F as a call of B::f: it checks, when F
+   returns, each postcondition of B::f that the virtual call may assume
+   (fast_contracts_virtual_assumed_post_p).  Any other SIP -- that of F
+   itself, whose contracts F checks itself, of a function F overrides that
+   has no such contracts, or zero -- calls F.
+
+   B::f's predicates are rewritten in F's terms as the D4405 override
+   shadows rewrite them (override_remap_r): `this' converted to the base
+   class B::f is found in, F's parameters, and F's result, converted to
+   B::f's return type for a covariant return.  A predicate that cannot be
+   rewritten so is not checked, and the virtual call checks it
+   (fast_contracts_transferable_p).  When B is found in more than one
+   subobject and B::f's contract assertions name `this'
+   (collect_overridden_functions), which subobject the call came through
+   is not known, and F has no thunk for B::f.  */
+
+/* True if the per-SIP thunk for BASE checks CONTRACT, a postcondition of
+   BASE.  */
+
+static bool
+sip_thunk_post_p (tree contract, tree base)
+{
+  return (POSTCONDITION_P (contract)
+	  && fast_contracts_virtual_assumed_post_p (contract, base));
+}
+
+/* The predicate of CONTRACT rewritten with THIS_EXPR for `this' and PARMS
+   mapping the parameters of its function, or NULL_TREE if it cannot be.  */
+
+static tree
+sip_thunk_rewrite (tree contract, tree this_expr,
+		   hash_map<tree, tree> &parms)
+{
+  tree pred = unshare_expr (CONTRACT_CONDITION (contract));
+  override_remap_data data = { &parms, this_expr, false, NULL, NULL };
+  if (cp_walk_tree (&pred, override_remap_r, &data, NULL))
+    return NULL_TREE;
+  return pred;
+}
+
+/* What the result of THUNK, a per-SIP thunk, is to the postconditions of
+   BASE: the result itself, or for a covariant return, the result
+   converted to BASE's return type, as a covariant thunk converts it.  */
+
+static tree
+sip_thunk_result (tree thunk, tree base)
+{
+  tree res = DECL_RESULT (thunk);
+  tree dtype = TREE_TYPE (TREE_TYPE (thunk));
+  tree btype = TREE_TYPE (TREE_TYPE (base));
+  if (same_type_ignoring_top_level_qualifiers_p (dtype, btype))
+    return res;
+  bool ref = TYPE_REF_P (dtype);
+  /* Never: an overrider's return type is its overridden function's, or
+     converts to it (covariant).  */
+  gcc_assert (ref ? TYPE_REF_P (btype)
+	      : TYPE_PTR_P (dtype) && TYPE_PTR_P (btype));
+  tree binfo = lookup_base (TYPE_MAIN_VARIANT (TREE_TYPE (dtype)),
+			    TYPE_MAIN_VARIANT (TREE_TYPE (btype)),
+			    ba_unique, NULL, tf_none);
+  gcc_assert (binfo && binfo != error_mark_node);
+  tree ptr = (ref ? build_nop (build_pointer_type (TREE_TYPE (dtype)), res)
+	      : res);
+  tree conv = build_base_path (PLUS_EXPR, ptr, binfo, /*nonnull=*/ref,
+			       tf_none);
+  gcc_assert (conv != error_mark_node);
+  return build_nop (btype, conv);
+}
+
+/* Build the per-SIP thunk of FN for BASE: a function of FN's class with
+   FN's type and parameters, with vague linkage, or internal linkage if FN
+   has it, under FN's assembler name with ".sip." and BASE's appended.  */
+
+static tree
+build_sip_thunk (tree fn, tree base)
+{
+  maybe_instantiate_noexcept (fn);
+  location_t loc = DECL_SOURCE_LOCATION (fn);
+  char *nn = concat (IDENTIFIER_POINTER (DECL_NAME (fn)), ".sip", NULL);
+  tree thunk = build_lang_decl_loc (loc, FUNCTION_DECL, get_identifier (nn),
+				    TREE_TYPE (fn));
+  free (nn);
+  nn = concat (IDENTIFIER_POINTER (DECL_ASSEMBLER_NAME (fn)), ".sip.",
+	       IDENTIFIER_POINTER (DECL_ASSEMBLER_NAME (base)), NULL);
+  SET_DECL_ASSEMBLER_NAME (thunk, get_identifier (nn));
+  free (nn);
+  DECL_CONTEXT (thunk) = DECL_CONTEXT (fn);
+  DECL_ARTIFICIAL (thunk) = true;
+  DECL_IGNORED_P (thunk) = true;
+  TREE_THIS_VOLATILE (thunk) = TREE_THIS_VOLATILE (fn);
+  DECL_INITIAL (thunk) = NULL_TREE;
+  DECL_RESULT (thunk) = NULL_TREE;
+  tree *last = &DECL_ARGUMENTS (thunk);
+  for (tree p = DECL_ARGUMENTS (fn); p; p = DECL_CHAIN (p))
+    {
+      *last = copy_forwarded_parm (p, thunk);
+      last = &DECL_CHAIN (*last);
+    }
+  set_sip_linkage (thunk, fn);
+  return thunk;
+}
+
+/* Define THUNK, the per-SIP thunk of FN for BASE, which is found in FN's
+   class in the subobjects BINFOS.  */
+
+static void
+define_sip_thunk (tree thunk, tree fn, tree base, vec<tree> &binfos)
+{
+  /* As for a contract wrapper (define_one_contract_wrapper_func).  */
+  bool noreturn_p = TREE_THIS_VOLATILE (thunk);
+  TREE_THIS_VOLATILE (thunk) = false;
+
+  start_preparsed_function (thunk, /*attrs=*/NULL_TREE,
+			    SF_DEFAULT | SF_PRE_PARSED);
+  tree body = begin_function_body ();
+  tree compound_stmt = begin_compound_stmt (BCS_FN_BODY);
+
+  tree specs = get_fn_contract_specifiers (base);
+  hash_map<tree, tree> parms;
+  map_override_parms (base, thunk, parms);
+
+  /* Per subobject, `this' converted to it.  */
+  auto_vec<tree> this_exprs;
+  for (tree binfo : binfos)
+    {
+      tree this_expr = build_base_path (PLUS_EXPR, DECL_ARGUMENTS (thunk),
+					binfo, /*nonnull=*/1, tf_none);
+      /* Never: BASE's class is a base of FN's
+	 (collect_overridden_functions).  */
+      gcc_assert (this_expr != error_mark_node);
+      this_exprs.safe_push (this_expr);
+    }
+
+  /* The checks of the postconditions.  */
+  tree checks = NULL_TREE;
+  tree *last = &checks;
+  tree result = NULL_TREE;
+  for (unsigned i = 0; i < this_exprs.length (); ++i)
+    {
+      for (tree c : tree_vec_range (specs))
+	{
+	  if (!sip_thunk_post_p (c, base))
+	    continue;
+	  tree r = POSTCONDITION_IDENTIFIER (c);
+	  if (r && r != error_mark_node && TREE_CODE (r) == PARM_DECL)
+	    {
+	      if (!result)
+		result = sip_thunk_result (thunk, base);
+	      parms.put (r, result);
+	    }
+	  tree pred = sip_thunk_rewrite (c, this_exprs[i], parms);
+	  /* Never: fast_contracts_transferable_p allowed it.  */
+	  gcc_assert (pred);
+	  tree check = copy_node (c);
+	  CONTRACT_CONDITION (check) = pred;
+	  CONTRACT_EVALUATION_SEMANTIC (check)
+	    = build_contract_semantic_slot
+		(ensure_evaluation_semantic (c, base, /*in_ce=*/false),
+		 CES_IGNORE);
+	  CONTRACT_CONSTEXPR_EVALUATION_SEMANTIC (check)
+	    = build_int_cst (uint16_type_node, CES_IGNORE);
+	  CONTRACT_DYNAMIC (check) = NULL_TREE;
+	  CONTRACT_EVALUATED_ASSUMPTION_P (check) = false;
+	  POSTCONDITION_IDENTIFIER (check) = NULL_TREE;
+	  *last = build_tree_list (NULL_TREE, check);
+	  last = &TREE_CHAIN (*last);
+	}
+    }
+
+  /* The call of FN, with the arguments forwarded as a thunk forwards
+     them.  */
+  releasing_vec args;
+  for (tree p = DECL_ARGUMENTS (thunk); p; p = DECL_CHAIN (p))
+    vec_safe_push (args, p);
+  tree call
+    = convert_from_reference (build_thunk_like_call (fn, args->length (),
+						     args->address ()));
+  if (!checks)
+    finish_return_stmt (call);
+  else
+    {
+      /* The checks, in a try/finally whose normal exit makes them, as
+	 maybe_apply_function_contracts places postcondition checks.  */
+      tree fnbody = push_stmt_list ();
+      finish_return_stmt (call);
+      fnbody = pop_stmt_list (fnbody);
+      tree try_fin = build_stmt (UNKNOWN_LOCATION, TRY_FINALLY_EXPR, fnbody,
+				 NULL_TREE);
+      add_stmt (try_fin);
+      TREE_OPERAND (try_fin, 1) = push_stmt_list ();
+      tree post_stmts = push_stmt_list ();
+      for (tree t = checks; t; t = TREE_CHAIN (t))
+	emit_contract_statement (TREE_VALUE (t));
+      post_stmts = pop_stmt_list (post_stmts);
+      post_stmts = wrap_postconditions_in_retval_cleanup (thunk, post_stmts);
+      if (flag_exceptions && !type_noexcept_p (TREE_TYPE (thunk)))
+	{
+	  /* Nothing on the exceptional path.  */
+	  tree eh_else = build_stmt (UNKNOWN_LOCATION, EH_ELSE_EXPR,
+				     NULL_TREE, NULL_TREE);
+	  add_stmt (eh_else);
+	  TREE_OPERAND (eh_else, 0) = push_stmt_list ();
+	  add_stmt (post_stmts);
+	  TREE_OPERAND (eh_else, 0)
+	    = pop_stmt_list (TREE_OPERAND (eh_else, 0));
+	  TREE_OPERAND (eh_else, 1) = push_stmt_list ();
+	  TREE_OPERAND (eh_else, 1)
+	    = pop_stmt_list (TREE_OPERAND (eh_else, 1));
+	}
+      else
+	add_stmt (post_stmts);
+      TREE_OPERAND (try_fin, 1) = pop_stmt_list (TREE_OPERAND (try_fin, 1));
+    }
+
+  finish_compound_stmt (compound_stmt);
+  finish_function_body (body);
+  tree done = finish_function (/*inline_p=*/false);
+  TREE_THIS_VOLATILE (thunk) = noreturn_p;
+  expand_or_defer_fn (done);
+}
+
+/* Build and define the per-SIP thunks of FN, a function with a SIP entry,
+   and return them: a TREE_LIST whose TREE_PURPOSEs are the functions FN
+   overrides they are for and whose TREE_VALUEs are the thunks.  */
+
+static tree
+define_sip_thunks (tree fn)
+{
+  auto_vec<tree> bases, binfos;
+  tree ctx = DECL_CONTEXT (fn);
+  collect_overridden_functions (ctx, TYPE_BINFO (ctx), fn, bases, binfos);
+  tree thunks = NULL_TREE;
+  for (unsigned i = 0; i < bases.length (); ++i)
+    {
+      tree base = bases[i];
+      /* Once per function, with all of its subobjects.  */
+      bool seen = false;
+      for (unsigned j = 0; j < i; ++j)
+	if (bases[j] == base)
+	  seen = true;
+      if (seen)
+	continue;
+      auto_vec<tree> subs;
+      for (unsigned j = i; j < bases.length (); ++j)
+	if (bases[j] == base)
+	  subs.safe_push (binfos[j]);
+
+      /* Only a SIP the call passes can match.  */
+      if (!contract_sip_passed_p (base))
+	continue;
+      /* A pure virtual function or an uninstantiated template has had
+	 nothing substitute its contracts yet, as for a wrapper.  */
+      maybe_instantiate_contracts (base, /*for_wrapper=*/true);
+      tree specs = get_fn_contract_specifiers (base);
+      /* Never: BASE has contracts (contract_sip_passed_p), and its class,
+	 a base of FN's, is complete, so they are parsed.  Were they not,
+	 the postconditions a virtual call through BASE assumes would go
+	 unchecked.  */
+      gcc_assert (specs && !contract_any_deferred_p (specs));
+      /* Which subobject a call came through matters, and is not known.  */
+      if (subs.length () > 1)
+	continue;
+      bool wanted = false;
+      for (tree c : tree_vec_range (specs))
+	if (sip_thunk_post_p (c, base))
+	  wanted = true;
+      if (!wanted)
+	continue;
+
+      tree thunk = build_sip_thunk (fn, base);
+      hash_map_maybe_create<hm_ggc> (sip_thunk_targets);
+      sip_thunk_targets->put (thunk, fn);
+      define_sip_thunk (thunk, fn, base, subs);
+      thunks = tree_cons (base, thunk, thunks);
+    }
+  return nreverse (thunks);
 }
 
 /* True if CONTRACT, of FN, has a usable predicate and a prove or diagnose
