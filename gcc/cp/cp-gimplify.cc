@@ -914,6 +914,9 @@ cp_gimplify_expr (tree *expr_p, gimple_seq *pre_p, gimple_seq *post_p)
       /* D4405: a temporary's destructor call that genericization did not
 	 reach (contract_resolve_pending_analysis).  */
       contract_resolve_pending_analysis (*expr_p);
+      /* -ffast-contracts: a virtual call passes the static interface
+	 pointer.  */
+      contract_maybe_add_sip (*expr_p);
       if (flag_strong_eval_order == 2
 	  && CALL_EXPR_FN (*expr_p)
 	  && !CALL_EXPR_OPERATOR_SYNTAX (*expr_p)

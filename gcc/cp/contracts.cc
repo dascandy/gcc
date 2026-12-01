@@ -5217,6 +5217,120 @@ contract_pmf_thunk (tree fn, bool lowering)
   return thunk;
 }
 
+/* Static interface pointers (-ffast-contracts with P3097).
+
+   A call through a vtable passes, in the static chain, the static interface
+   pointer (SIP) of the function the call names: the address of that
+   function's slot in the primary vtable of its class, the static interface
+   through which the call was made.  The static chain is a register no
+   virtual function uses otherwise (%r10 on x86-64), so a function that
+   does not look at the SIP, and code compiled without -ffast-contracts,
+   are unaffected by it.  A call that names a function whose contracts
+   give the function the call reaches nothing to do for it passes zero
+   instead (contract_sip_passed_p), so that the register never holds a SIP
+   left over from an earlier call: every call through a vtable writes it,
+   except one of a C-variadic function, which nothing reads it in.
+
+   The SIP is added to a call when it is gimplified (contract_maybe_add_sip),
+   so that the front end never sees it.  The function the call names is
+   found from the class of `this' in the type of the OBJ_TYPE_REF and its
+   vtable index.  The vtable the SIP points into is marked used when the
+   call is built (contract_note_virtual_call), which is when that is still
+   decided.  */
+
+/* True if a call of FN, a virtual function, through a vtable passes FN's
+   SIP rather than zero: if FN has contracts, other than a destructor, a
+   C-variadic or an immediate function.  */
+
+bool
+contract_sip_passed_p (tree fn)
+{
+  return (TREE_CODE (fn) == FUNCTION_DECL
+	  && fast_contracts_virtual_p (fn)
+	  && !DECL_THUNK_P (fn)
+	  && !DECL_DESTRUCTOR_P (fn)
+	  && !DECL_IMMEDIATE_FUNCTION_P (fn)
+	  && !stdarg_p (TREE_TYPE (fn))
+	  && get_fn_contract_specifiers (DECL_ORIGIN (fn)));
+}
+
+/* The SIP of FN, a function for which contract_sip_passed_p holds: the
+   address of its slot in the primary vtable of its class.  */
+
+static tree
+build_contract_sip (tree fn)
+{
+  tree vtbl = build_vtbl_address (TYPE_BINFO (DECL_CONTEXT (fn)));
+  tree off = size_binop (MULT_EXPR,
+			 fold_convert (sizetype, DECL_VINDEX (fn)),
+			 TYPE_SIZE_UNIT (vtable_entry_type));
+  return fold_convert (const_ptr_type_node,
+		       fold_build_pointer_plus (vtbl, off));
+}
+
+/* A virtual call of FN is being built.  If it passes FN's SIP, mark the
+   vtable the SIP points into used, so that it is emitted with the
+   translation unit unless another one does: the SIP is only added when the
+   call is gimplified (contract_maybe_add_sip), when it is too late for
+   that.  */
+
+void
+contract_note_virtual_call (tree fn)
+{
+  if (contract_sip_passed_p (fn))
+    build_vtbl_address (TYPE_BINFO (DECL_CONTEXT (fn)));
+}
+
+/* The function that REF, an OBJ_TYPE_REF of a C++ virtual call, names: the
+   one at its vtable index in the class of `this' in its type, which
+   declares it.  NULL_TREE if there is none.  */
+
+static tree
+obj_type_ref_named_function (tree ref)
+{
+  tree fntype = TREE_TYPE (TREE_TYPE (ref));
+  tree ctype = TYPE_MAIN_VARIANT (TYPE_METHOD_BASETYPE (fntype));
+  if (!CLASS_TYPE_P (ctype) || !TYPE_POLYMORPHIC_P (ctype)
+      || !TYPE_BINFO (ctype)
+      || !tree_fits_uhwi_p (OBJ_TYPE_REF_TOKEN (ref)))
+    return NULL_TREE;
+  unsigned HOST_WIDE_INT idx = tree_to_uhwi (OBJ_TYPE_REF_TOKEN (ref));
+  tree v = BINFO_VIRTUALS (TYPE_BINFO (ctype));
+  for (; v && idx; v = TREE_CHAIN (v))
+    --idx;
+  if (!v)
+    return NULL_TREE;
+  tree fn = BV_FN (v);
+  while (DECL_THUNK_P (fn))
+    fn = THUNK_TARGET (fn);
+  return fn;
+}
+
+/* If CALL, a CALL_EXPR being gimplified, is a C++ call through a vtable
+   that has no static chain yet, give it the SIP of the function it names,
+   or zero (contract_sip_passed_p).  Not if it calls a C-variadic
+   function.  */
+
+void
+contract_maybe_add_sip (tree call)
+{
+  if (!flag_fast_contracts || !flag_contracts_p3097 || flag_contracts_p4405)
+    return;
+  tree fn = CALL_EXPR_FN (call);
+  if (!fn || TREE_CODE (fn) != OBJ_TYPE_REF
+      || CALL_EXPR_STATIC_CHAIN (call)
+      || !INDIRECT_TYPE_P (TREE_TYPE (fn))
+      || TREE_CODE (TREE_TYPE (TREE_TYPE (fn))) != METHOD_TYPE
+      || stdarg_p (TREE_TYPE (TREE_TYPE (fn))))
+    return;
+  tree named = obj_type_ref_named_function (fn);
+  if (!named)
+    return;
+  CALL_EXPR_STATIC_CHAIN (call)
+    = (contract_sip_passed_p (named) ? build_contract_sip (named)
+       : null_pointer_node);
+}
+
 void
 start_function_contracts (tree fndecl)
 {
@@ -8558,6 +8672,7 @@ define_one_contract_wrapper_func (tree fndecl, tree wrapdecl)
       tree t = build_pointer_type (TREE_TYPE (fndecl));
       fn = build_vfn_ref (*class_ptr, DECL_VINDEX (fndecl));
       TREE_TYPE (fn) = t;
+      contract_note_virtual_call (fndecl);
     }
 
   /* Pass a C-variadic callee's variadic arguments on unchanged; see

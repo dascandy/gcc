@@ -3549,7 +3549,8 @@ gimple_seq_discard (gimple_seq seq)
 
 /* See if STMT now calls function that takes no parameters and if so, drop
    call arguments.  This is used when devirtualization machinery redirects
-   to __builtin_unreachable or __cxa_pure_virtual.  */
+   to __builtin_unreachable or __cxa_pure_virtual.  Likewise drop a static
+   chain the function does not use.  */
 
 void
 maybe_remove_unused_call_args (struct function *fn, gimple *stmt)
@@ -3560,6 +3561,13 @@ maybe_remove_unused_call_args (struct function *fn, gimple *stmt)
       && gimple_call_num_args (stmt))
     {
       gimple_set_num_ops (stmt, 3);
+      update_stmt_fn (fn, stmt);
+    }
+  /* Nor a static chain the function does not use: an indirect call that
+     passes one may become a call of a function that takes none.  */
+  if (gimple_call_chain (stmt) && !DECL_STATIC_CHAIN (decl))
+    {
+      gimple_call_set_chain (as_a <gcall *> (stmt), NULL_TREE);
       update_stmt_fn (fn, stmt);
     }
 }

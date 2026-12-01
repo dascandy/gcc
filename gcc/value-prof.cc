@@ -1348,6 +1348,10 @@ gimple_ic (gcall *icall_stmt, struct cgraph_node *direct_call,
   assign_discriminators_to_stmt
     (dcall_stmt, 0, allocate_copyid_base (gimple_location (dcall_stmt), 1));
   gimple_call_set_fndecl (dcall_stmt, direct_call->decl);
+  /* An indirect call may pass a static chain the direct callee does not
+     use.  */
+  if (gimple_call_chain (dcall_stmt) && !DECL_STATIC_CHAIN (direct_call->decl))
+    gimple_call_set_chain (dcall_stmt, NULL_TREE);
   dflags = flags_from_decl_or_type (direct_call->decl);
   if ((dflags & ECF_NORETURN) != 0
       && should_remove_lhs_p (gimple_call_lhs (dcall_stmt)))

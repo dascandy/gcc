@@ -1,10 +1,11 @@
 // -ffast-contracts with P3097: a pointer to member function made from a
 // virtual function points to a thunk that checks its preconditions and
-// dispatches, with the layout of a pointer to a non-virtual function,
-// whether or not the function has a precondition.  The thunk has vague
-// linkage, so that such pointers compare equal across translation units.  A
-// C-variadic virtual function keeps the layout of a pointer to a virtual
-// function.
+// dispatches, passing the static interface pointer of the function, or
+// zero, as a virtual call does, with the layout of a pointer to a
+// non-virtual function, whether or not the function has a precondition.
+// The thunk has vague linkage, so that such pointers compare equal across
+// translation units.  A C-variadic virtual function keeps the layout of a
+// pointer to a virtual function.
 // { dg-do compile { target { c++26 && { i?86-*-linux* x86_64-*-linux* } } } }
 // { dg-additional-options "-fcontracts -fcontracts-p3097 -ffast-contracts -O2" }
 
@@ -24,6 +25,8 @@ int via_const (B *b, int x) { int (B::*p) (int) = &B::f; return (b->*p) (x); }
 
 // { dg-final { scan-assembler {\n_Z6make_fv:\n(?:(?!\t\.size)[^\n]*\n)*?\tmov[lq]\t\$_ZN1B1fEi\.contract_virtual, } } }
 // { dg-final { scan-assembler {\n_Z6make_gv:\n(?:(?!\t\.size)[^\n]*\n)*?\tmov[lq]\t\$_ZN1B1gEi\.contract_virtual, } } }
+// { dg-final { scan-assembler {\n_ZN1B1fEi\.contract_virtual:\n(?:(?!\t\.size)[^\n]*\n)*?\tmovl\t\$_ZTV1B\+16, %r10d\n} { target { x86_64-*-linux* && lp64 } } } }
+// { dg-final { scan-assembler {\n_ZN1B1gEi\.contract_virtual:\n(?:(?!\t\.size)[^\n]*\n)*?\txorl\t%r10d, %r10d\n} { target { x86_64-*-linux* && lp64 } } } }
 // { dg-final { scan-assembler {\n_Z6make_vv:\n(?:(?!\t\.size)[^\n]*\n)*?\tmovl\t\$17, } } }
 // { dg-final { scan-assembler {\t\.weak\t_ZN1B1fEi\.contract_virtual\n} } }
 // { dg-final { scan-assembler {\t\.section\t\.text\._ZN1B1fEi\.contract_virtual,"axG",@progbits,_ZN1B1fEi\.contract_virtual,comdat\n} } }
