@@ -213,6 +213,7 @@ extern tree finish_contract_condition		(cp_expr);
 extern tree finish_contract_message_string	(tree, tree, location_t);
 extern tree finish_contract_message		(tree, tree, tree, location_t);
 extern bool maybe_define_contract_wrapper	(tree);
+extern bool contract_forwarding_function_p	(tree);
 extern void update_late_contract		(tree, tree, tree, cp_expr,
 						 char *);
 extern void check_redecl_contract		(tree, tree);

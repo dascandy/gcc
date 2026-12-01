@@ -4930,6 +4930,41 @@ get_orig_func_for_wrapper (tree wrapper)
   return result ? *result : NULL_TREE;
 }
 
+/* A copy of P, a parameter of a function, for DECL, a function made from
+   it that checks contracts copied from it and passes its parameters on to
+   it or to another function as a thunk does (build_thunk_like_call), with
+   warnings about the copy suppressed.  If the function has been
+   genericized already, a parameter passed by invisible reference has its
+   reference type (cp_genericize).  The contracts use the parameter as the
+   object, as the function's body did, so the copy gets the object's type
+   back; DECL's own genericization passes it by reference again.  */
+
+static tree
+copy_forwarded_parm (tree p, tree decl)
+{
+  tree copy = copy_decl (p);
+  if (DECL_BY_REFERENCE (copy))
+    {
+      TREE_TYPE (copy) = TREE_TYPE (TREE_TYPE (copy));
+      DECL_BY_REFERENCE (copy) = false;
+      relayout_decl (copy);
+    }
+  suppress_warning (copy);
+  DECL_CONTEXT (copy) = decl;
+  return copy;
+}
+
+/* True if FN, a function, passes its parameters on as a thunk does
+   (build_thunk_like_call): if it is a contract wrapper.  Its call does not
+   copy a parameter passed by invisible reference, but passes the
+   reference on (cp_genericize_r).  */
+
+bool
+contract_forwarding_function_p (tree fn)
+{
+  return DECL_LANG_SPECIFIC (fn) && DECL_CONTRACT_WRAPPER (fn);
+}
+
 /* Build a declaration for the contract wrapper of a caller FNDECL.
    We're making a caller side contract check wrapper. For caller side contract
    checks, postconditions are only checked if check_post is true.
@@ -5000,9 +5035,7 @@ build_contract_wrapper_function (tree fndecl)
       tree *last_a = &DECL_ARGUMENTS (wrapdecl);
       for (; p; p = TREE_CHAIN (p))
 	{
-	  *last_a = copy_decl (p);
-	  suppress_warning (*last_a);
-	  DECL_CONTEXT (*last_a) = wrapdecl;
+	  *last_a = copy_forwarded_parm (p, wrapdecl);
 	  last_a = &TREE_CHAIN (*last_a);
 	}
     }

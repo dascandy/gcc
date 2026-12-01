@@ -1167,6 +1167,18 @@ is_invisiref_parm (const_tree t)
 	  && DECL_BY_REFERENCE (t));
 }
 
+/* True if CALL, a CALL_EXPR in the function being genericized, passes
+   that function's parameters on as a thunk does, as a contract wrapper's
+   call of the function it wraps does (build_thunk_like_call).  */
+
+static bool
+contract_forwarding_call_p (tree call)
+{
+  return (CALL_FROM_THUNK_P (call)
+	  && current_function_decl
+	  && contract_forwarding_function_p (current_function_decl));
+}
+
 /* A stable comparison routine for use with splay trees and DECLs.  */
 
 static int
@@ -2024,6 +2036,26 @@ cp_genericize_r (tree *stmt_p, int *walk_subtrees, void *data)
   if ((TREE_CODE (stmt) == CALL_EXPR && call_from_lambda_thunk_p (stmt))
       || (TREE_CODE (stmt) == AGGR_INIT_EXPR && AGGR_INIT_FROM_THUNK_P (stmt)))
     {
+      *walk_subtrees = 0;
+      return NULL;
+    }
+
+  /* Likewise for a contract wrapper's call of the function it wraps
+     (build_thunk_like_call), which passes the wrapper's parameters on:
+     a parameter passed by invisible reference is passed on as the
+     reference, or the call would copy the object, which neither the
+     inliner nor expand_call can do for such a type.  The rest of the
+     call, such as the vtable lookup of a virtual call, is genericized as
+     usual.  */
+  if (TREE_CODE (stmt) == CALL_EXPR
+      && contract_forwarding_call_p (stmt))
+    {
+      cp_walk_tree (&CALL_EXPR_FN (stmt), cp_genericize_r, data, NULL);
+      cp_walk_tree (&CALL_EXPR_STATIC_CHAIN (stmt), cp_genericize_r, data,
+		    NULL);
+      for (int i = 0; i < call_expr_nargs (stmt); i++)
+	if (!is_invisiref_parm (CALL_EXPR_ARG (stmt, i)))
+	  cp_walk_tree (&CALL_EXPR_ARG (stmt, i), cp_genericize_r, data, NULL);
       *walk_subtrees = 0;
       return NULL;
     }
