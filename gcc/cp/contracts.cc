@@ -5118,12 +5118,15 @@ get_or_create_contract_wrapper_function (tree fndecl, tree tuple)
    with their own semantics and dispatches, so that a call through the
    pointer checks them, and is made, as a virtual call of FN is.  Not for a
    C-variadic function, whose wrapper passes the variadic arguments on and
-   so has to be inlined, nor for an immediate function, which is only
-   called in constant evaluation (p3097_virtual_wrapper_shared_p).  The
-   thunk is created when the pointer to member is first made
-   (make_ptrmem_cst), so that it is defined with the other wrappers at the
-   end of the translation unit, and found again when the pointer is lowered
-   (expand_ptrmemfunc_cst), which for a variable's initializer is later.  */
+   so has to be inlined (p3097_virtual_wrapper_shared_p).  The thunk is
+   created when the pointer to member is first made (make_ptrmem_cst), so
+   that it is defined with the other wrappers at the end of the translation
+   unit, and found again when the pointer is lowered
+   (expand_ptrmemfunc_cst), which for a variable's initializer is later.
+   The thunk of an immediate function is an immediate function too
+   (build_contract_wrapper_function), which a pointer made from it points
+   to only in constant evaluation, which defines it when it is first called
+   (maybe_define_contract_wrapper), so it may be made at any time.  */
 
 static GTY(()) hash_map<tree, tree, pch_traits> *pmf_thunks = nullptr;
 
@@ -5142,12 +5145,11 @@ contract_pmf_thunk (tree fn, bool lowering)
 {
   if (TREE_CODE (fn) != FUNCTION_DECL
       || !p3097_virtual_wrapper_shared_p (fn)
-      || DECL_IMMEDIATE_FUNCTION_P (fn)
       || !handle_caller_contracts_p (fn))
     return NULL_TREE;
   if (tree *thunk = hash_map_safe_get (pmf_thunks, fn))
     return *thunk;
-  if (contract_wrappers_emitted)
+  if (contract_wrappers_emitted && !DECL_IMMEDIATE_FUNCTION_P (fn))
     {
       /* Never: the pointers to member in variables' initializers, which
 	 are lowered last, had their thunks made before
