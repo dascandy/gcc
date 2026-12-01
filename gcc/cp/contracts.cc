@@ -5260,6 +5260,44 @@ get_or_create_contract_wrapper_function (tree fndecl, tree tuple)
 
 static GTY(()) hash_map<tree, tree, pch_traits> *pmf_thunks = nullptr;
 
+static bool sip_va_function_p (tree);
+
+/* -ffast-contracts with P3097: the thunks of C-variadic functions
+   (build_va_pmf_thunk) -> the function, and the list of them, to be
+   defined (emit_contract_wrapper_func).  */
+
+static GTY(()) hash_map<tree, tree, pch_traits> *va_pmf_thunks;
+static GTY(()) vec<tree, va_gc> *va_pmf_thunks_to_define;
+
+/* The thunk of FN, a C-variadic virtual function (contract_pmf_thunk).  It
+   cannot be FN's wrapper of a virtual call, which passes the variadic
+   arguments on with __builtin_va_arg_pack and so has to be inlined.  A
+   wrapper of its own, it checks the preconditions, assumes or checks the
+   postconditions and dispatches as that wrapper does, but starts a
+   va_list of its variadic arguments, and calls through the vtable with
+   only FN's other arguments, and in the static chain, a pointer to a
+   context: FN's SIP, or zero, and the va_list, with the lowest bit set
+   (sip_va_context).  Whatever function the slot holds is the SIP entry of
+   a C-variadic function (contract_sip_entry_p), which then takes the SIP
+   and the variadic arguments from there (sip_entry_va_list).  */
+
+static tree
+build_va_pmf_thunk (tree fn)
+{
+  tree thunk = build_contract_wrapper_function (fn);
+  DECL_DISREGARD_INLINE_LIMITS (thunk) = false;
+  DECL_ATTRIBUTES (thunk) = remove_attribute ("always_inline",
+					      DECL_ATTRIBUTES (thunk));
+  set_wrapper_tuple (thunk, NULL_TREE);
+  hash_map_maybe_create<hm_ggc> (decl_for_wrapper);
+  decl_for_wrapper->put (thunk, fn);
+  make_virtual_wrapper_comdat (fn, thunk);
+  hash_map_maybe_create<hm_ggc> (va_pmf_thunks);
+  va_pmf_thunks->put (thunk, fn);
+  vec_safe_push (va_pmf_thunks_to_define, thunk);
+  return thunk;
+}
+
 /* True once the contract wrappers have been emitted for the last time
    (emit_contract_wrapper_func), after which a new one would never be
    defined.  */
@@ -5273,8 +5311,12 @@ static bool contract_wrappers_emitted;
 tree
 contract_pmf_thunk (tree fn, bool lowering)
 {
-  if (TREE_CODE (fn) != FUNCTION_DECL
-      || !p3097_virtual_wrapper_shared_p (fn))
+  if (TREE_CODE (fn) != FUNCTION_DECL)
+    return NULL_TREE;
+  /* -ffast-contracts: also for a C-variadic function, which has a SIP
+     entry that takes its variadic arguments as a va_list (build_va_pmf_thunk).  */
+  bool va = stdarg_p (TREE_TYPE (fn));
+  if (va ? !sip_va_function_p (fn) : !p3097_virtual_wrapper_shared_p (fn))
     return NULL_TREE;
   if (tree *thunk = hash_map_safe_get (pmf_thunks, fn))
     return *thunk;
@@ -5282,7 +5324,7 @@ contract_pmf_thunk (tree fn, bool lowering)
      assertions or not, so that every call through a pointer to a virtual
      member function is made by the wrapper of a virtual call.  */
   if (!(fast_contracts_virtual_p (fn) && !processing_template_decl)
-      && !handle_caller_contracts_p (fn))
+      && (va || !handle_caller_contracts_p (fn)))
     return NULL_TREE;
   if (contract_wrappers_emitted && !DECL_IMMEDIATE_FUNCTION_P (fn))
     {
@@ -5293,7 +5335,8 @@ contract_pmf_thunk (tree fn, bool lowering)
       gcc_assert (!lowering);
       return NULL_TREE;
     }
-  tree thunk = get_or_create_contract_wrapper_function (fn, NULL_TREE);
+  tree thunk = (va ? build_va_pmf_thunk (fn)
+		: get_or_create_contract_wrapper_function (fn, NULL_TREE));
   if (!thunk || thunk == error_mark_node)
     return NULL_TREE;
   hash_map_maybe_create<hm_ggc> (pmf_thunks);
@@ -5960,20 +6003,22 @@ sip_adjust_this (tree this_parm, tree thunk, tree fn)
   return build_nop (TREE_TYPE (DECL_ARGUMENTS (fn)), ptr);
 }
 
-/* The va_list holding the variadic arguments of ENTRY, a SIP entry of a
-   C-variadic function being defined, as a va_list argument: one ENTRY
-   starts, and ends when it returns.  */
+static tree sip_thunk_local (tree, tree, tree);
+
+/* Start a va_list of the variadic arguments of FNDECL, a C-variadic
+   function being defined, that ends when it returns.  Return it as a
+   va_list argument.  */
 
 static tree
-sip_entry_va_list (tree entry)
+sip_start_va_list (tree fndecl)
 {
-  tree ap = build_decl (DECL_SOURCE_LOCATION (entry), VAR_DECL,
+  tree ap = build_decl (DECL_SOURCE_LOCATION (fndecl), VAR_DECL,
 			get_identifier ("__contract_sip_va"),
 			va_list_type_node);
   DECL_ARTIFICIAL (ap) = true;
   DECL_IGNORED_P (ap) = true;
   TREE_USED (ap) = true;
-  DECL_CONTEXT (ap) = entry;
+  DECL_CONTEXT (ap) = fndecl;
   layout_decl (ap, 0);
   pushdecl (ap);
   add_decl_expr (ap);
@@ -5982,11 +6027,83 @@ sip_entry_va_list (tree entry)
 	      : build_address (ap));
   finish_expr_stmt (build_call_expr (builtin_decl_explicit
 				       (BUILT_IN_VA_START), 2, ref,
-				     tree_last (DECL_ARGUMENTS (entry))));
+				     tree_last (DECL_ARGUMENTS (fndecl))));
   push_cleanup (ap, build_call_expr (builtin_decl_explicit (BUILT_IN_VA_END),
 				     1, unshare_expr (ref)),
 		/*eh_only=*/false);
   return array_p ? unshare_expr (ref) : ap;
+}
+
+/* The va_list holding the variadic arguments of ENTRY, a SIP entry of a
+   C-variadic function being defined, as a va_list argument, and in *SIP,
+   the static chain, the SIP the call passed.  The static chain is either
+   that SIP, or zero, and the variadic arguments those of ENTRY, or a
+   pointer, with the lowest bit set, to a context the thunk of a pointer to
+   member function made (sip_va_context): the SIP, or zero, and the
+   va_list of the variadic arguments of the thunk.  ENTRY starts a va_list
+   of its own either way.  */
+
+static tree
+sip_entry_va_list (tree entry, tree *sip)
+{
+  tree own = sip_start_va_list (entry);
+  tree type = TREE_TYPE (own);
+  tree chain = *sip;
+  tree tagged
+    = fold_build2 (NE_EXPR, boolean_type_node,
+		   fold_build2 (BIT_AND_EXPR, uintptr_type_node,
+				fold_convert (uintptr_type_node, chain),
+				build_one_cst (uintptr_type_node)),
+		   build_zero_cst (uintptr_type_node));
+  tagged = sip_thunk_local (entry, boolean_type_node, tagged);
+  tree ctx = build_nop (build_pointer_type (const_ptr_type_node),
+			fold_build_pointer_plus_hwi (chain, -1));
+  ctx = sip_thunk_local (entry, TREE_TYPE (ctx),
+			 build3 (COND_EXPR, TREE_TYPE (ctx), tagged, ctx,
+				 build_zero_cst (TREE_TYPE (ctx))));
+  tree elt0 = build1 (INDIRECT_REF, const_ptr_type_node, ctx);
+  tree elt1 = build1 (INDIRECT_REF, const_ptr_type_node,
+		      fold_build_pointer_plus_hwi
+			(ctx, int_size_in_bytes (const_ptr_type_node)));
+  *sip = sip_thunk_local (entry, const_ptr_type_node,
+			  build3 (COND_EXPR, const_ptr_type_node, tagged,
+				  elt0, chain));
+  return sip_thunk_local (entry, type,
+			  build3 (COND_EXPR, type, tagged,
+				  fold_convert (type, elt1), own));
+}
+
+/* In the thunk of a pointer to member function made from FNDECL, a
+   C-variadic function, being defined (build_va_pmf_thunk), the static
+   chain to call through the vtable with: a pointer, with the lowest bit
+   set, to a context of FNDECL's SIP, or zero, and a va_list of the
+   thunk's variadic arguments (sip_entry_va_list).  */
+
+static tree
+sip_va_context (tree thunk, tree fndecl)
+{
+  tree ap = sip_start_va_list (thunk);
+  tree type = build_array_type_nelts (const_ptr_type_node, 2);
+  tree ctx = build_decl (DECL_SOURCE_LOCATION (thunk), VAR_DECL,
+			 get_identifier ("__contract_sip_ctx"), type);
+  DECL_ARTIFICIAL (ctx) = true;
+  DECL_IGNORED_P (ctx) = true;
+  TREE_USED (ctx) = true;
+  TREE_ADDRESSABLE (ctx) = true;
+  DECL_CONTEXT (ctx) = thunk;
+  layout_decl (ctx, 0);
+  pushdecl (ctx);
+  add_decl_expr (ctx);
+  tree sip = (contract_sip_passed_p (fndecl) ? build_contract_sip (fndecl)
+	      : null_pointer_node);
+  tree vals[2] = { sip, ap };
+  for (int i = 0; i < 2; ++i)
+    finish_expr_stmt (build2 (MODIFY_EXPR, const_ptr_type_node,
+			      build4 (ARRAY_REF, const_ptr_type_node, ctx,
+				      size_int (i), NULL_TREE, NULL_TREE),
+			      fold_convert (const_ptr_type_node, vals[i])));
+  return fold_build_pointer_plus_hwi (build_nop (const_ptr_type_node,
+						 build_address (ctx)), 1);
 }
 
 static tree define_sip_thunks (tree);
@@ -6044,13 +6161,16 @@ define_sip_entry (tree entry)
   if (tree thunk = contract_sip_entry_target (entry))
     if (DECL_THUNK_P (thunk))
       (*args)[0] = sip_adjust_this ((*args)[0], thunk, fn);
-  /* For a C-variadic FN, the variadic arguments, as a va_list.  */
+  /* For a C-variadic FN, the variadic arguments, as a va_list, and the
+     SIP, from a context if a pointer to member function's thunk made the
+     call.  */
+  tree passed = sip;
   if (va)
-    vec_safe_push (args, sip_entry_va_list (entry));
+    vec_safe_push (args, sip_entry_va_list (entry, &passed));
 
   for (tree t = thunks; t; t = TREE_CHAIN (t))
     {
-      tree cond = build2 (EQ_EXPR, boolean_type_node, sip,
+      tree cond = build2 (EQ_EXPR, boolean_type_node, passed,
 			  build_contract_sip (TREE_PURPOSE (t)));
       tree if_stmt = begin_if_stmt ();
       finish_if_stmt_cond (cond, if_stmt);
@@ -9505,17 +9625,21 @@ define_one_contract_wrapper_func (tree fndecl, tree wrapdecl)
     }
 
   /* Pass a C-variadic callee's variadic arguments on unchanged; see
-     build_contract_wrapper_function.  */
-  if (stdarg_p (TREE_TYPE (fndecl)))
+     build_contract_wrapper_function.  The thunk of a pointer to member
+     function passes them in a va_list instead (build_va_pmf_thunk).  */
+  tree chain = NULL_TREE;
+  if (hash_map_safe_get (va_pmf_thunks, wrapdecl))
+    chain = sip_va_context (wrapdecl, fndecl);
+  else if (stdarg_p (TREE_TYPE (fndecl)))
     vec_safe_push (args, build_call_expr (builtin_decl_explicit
 					    (BUILT_IN_VA_ARG_PACK), 0));
 
   /* A reference result is returned as the lvalue it designates, as
      build_cxx_call returns it: finish_return_stmt expects no expression of
      reference type (GCC-678).  */
-  tree call
-    = convert_from_reference (build_thunk_like_call (fn, args->length (),
-						     args->address ()));
+  tree call = build_thunk_like_call (fn, args->length (), args->address ());
+  CALL_EXPR_STATIC_CHAIN (call) = chain;
+  call = convert_from_reference (call);
 
   finish_return_stmt (call);
 
@@ -9643,6 +9767,12 @@ emit_contract_wrapper_func (bool done)
   if (done)
     contract_wrappers_emitted = true;
   bool more = emit_sip_entries (done);
+  while (!vec_safe_is_empty (va_pmf_thunks_to_define))
+    {
+      tree thunk = va_pmf_thunks_to_define->pop ();
+      define_one_contract_wrapper_func (*va_pmf_thunks->get (thunk), thunk);
+      more = true;
+    }
   gcc_checking_assert (!done || !more);
   if (!decl_wrapper_fn || decl_wrapper_fn->is_empty ())
     return more;
