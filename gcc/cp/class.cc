@@ -10763,10 +10763,17 @@ build_vtbl_initializer (tree binfo,
 	      fn = contract_sip_vtable_fn (fn, fn_original);
 	      if (!integer_zerop (delta) || vcall_index)
 		{
-		  fn = make_thunk (fn, /*this_adjusting=*/1,
-				   delta, vcall_index);
-		  if (!DECL_NAME (fn))
-		    finish_thunk (fn);
+		  /* -ffast-contracts: or an adjusting entry.  */
+		  if (tree adj = contract_sip_adjusting_entry (fn, delta,
+							       vcall_index))
+		    fn = adj;
+		  else
+		    {
+		      fn = make_thunk (fn, /*this_adjusting=*/1,
+				       delta, vcall_index);
+		      if (!DECL_NAME (fn))
+			finish_thunk (fn);
+		    }
 		}
 	      /* Take the address of the function, considering it to be of an
 		 appropriate generic type.  */

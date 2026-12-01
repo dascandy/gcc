@@ -2,8 +2,8 @@
 // static chain (%r10 on x86-64), the static interface pointer of the
 // function the call names -- the address of that function's slot in the
 // primary vtable of its class -- if the function has contracts, and zero
-// otherwise, also for a destructor.  A call of a C-variadic function, and
-// a call that does not dispatch, pass nothing.
+// otherwise, also for a destructor, and also for a C-variadic function.
+// A call that does not dispatch passes nothing.
 // { dg-do compile { target { c++26 && { x86_64-*-linux* && lp64 } } } }
 // { dg-additional-options "-fcontracts -fcontracts-p3097 -ffast-contracts -O2" }
 
@@ -33,6 +33,6 @@ int call_qualified (D *d, int x) { return d->B::f (x); }
 // { dg-final { scan-assembler {\n_Z6call_gP1Bi:\n(?:(?!\t\.size)[^\n]*\n)*?\tmovl\t\$_ZTV1B\+24, %r10d\n} } }
 // { dg-final { scan-assembler {\n_Z7call_dgP1Di:\n(?:(?!\t\.size)[^\n]*\n)*?\txorl\t%r10d, %r10d\n} } }
 // { dg-final { scan-assembler {\n_Z6call_hP1Bi:\n(?:(?!\t\.size)[^\n]*\n)*?\txorl\t%r10d, %r10d\n} } }
-// { dg-final { scan-assembler-not {\n_Z6call_vP1B:\n(?:(?!\t\.size)[^\n]*\n)*?%r10} } }
+// { dg-final { scan-assembler {\n_Z6call_vP1B:\n(?:(?!\t\.size)[^\n]*\n)*?\tmovl\t\$_ZTV1B\+40, %r10d\n} } }
 // { dg-final { scan-assembler {\n_Z7destroyP1B:\n(?:(?!\t\.size)[^\n]*\n)*?\txorl\t%r10d, %r10d\n} } }
 // { dg-final { scan-assembler-not {\n_Z14call_qualifiedP1Di:\n(?:(?!\t\.size)[^\n]*\n)*?%r10} } }

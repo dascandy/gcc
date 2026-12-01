@@ -3605,8 +3605,8 @@ assumes, with an evaluation semantic chosen at compile time.  A virtual
 call (@option{-fcontracts-p3097}) likewise assumes, rather than checks,
 the postconditions of the function it names that their semantic enforces
 or assumes, and that the function the call reaches checks (see below):
-not one of a C-variadic function, nor, except for a destructor, one whose
-predicate makes a temporary or contains a lambda.  It does not apply to a
+not, except for a destructor, one whose predicate makes a temporary or
+contains a lambda.  It does not apply to a
 postcondition with captures, to a call through a function pointer, or with
 @option{-fcontracts-p4405}.
 
@@ -3638,7 +3638,7 @@ slot in the primary vtable of its class.  It tells the function that the
 call reaches through which interface the call was made.  A call that
 names a function without contracts, or a destructor, passes zero instead,
 so that the register never holds a static interface pointer left over
-from an earlier call; a call of a C-variadic function passes nothing.  No
+from an earlier call.  No
 virtual function otherwise uses the static chain register, so this does
 not change how code compiled without @option{-ffast-contracts} calls or is
 called.
@@ -3656,6 +3656,22 @@ hidden visibility and vague linkage.  Code compiled without
 @option{-ffast-contracts} that calls such a function through a vtable
 leaves the static chain register as it is, which the entry may take for
 the static interface pointer of the function the call named.
+
+A vtable slot of a C-variadic virtual function always holds such an
+entry, with contracts or not.  It starts a @code{va_list} of the variadic
+arguments, and passes it, instead of the variadic arguments, to the
+thunks, and instead of the function, calls the function's @code{va_list}
+clone: a function with the function's parameters followed by a
+@code{va_list}, whose body is a copy of the function's in which each
+@code{va_start} is a @code{va_copy} of that @code{va_list}.  The clone is
+named after the function's assembler name with @samp{.va} appended, has
+the function's linkage and visibility, and is emitted wherever the
+function is.  GCC cannot make a function that uses
+@code{__builtin_va_arg_pack}, @code{__builtin_va_arg_pack_len},
+@code{__builtin_next_arg} or @code{__builtin_apply_args} such a clone.  In
+the vtable of a base other than the first, the slot holds, instead of a
+thunk of the entry, an adjusting entry that adjusts @code{this} itself,
+named after the function's thunk with @samp{.sip} appended.
 
 With @option{-fcontracts-p3097}, a pointer to member function made from a
 virtual function points to a thunk that checks the function's

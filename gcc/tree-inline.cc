@@ -2201,6 +2201,8 @@ copy_bb (copy_body_data *id, basic_block bb,
 	      gimple_call_copy_flags (new_call, call_stmt);
 	      gimple_call_set_va_arg_pack (new_call, false);
 	      gimple_call_set_fntype (new_call, gimple_call_fntype (call_stmt));
+	      /* And the static chain.  */
+	      gimple_call_set_chain (new_call, gimple_call_chain (call_stmt));
 	      /* location includes block.  */
 	      gimple_set_location (new_call, gimple_location (stmt));
 	      gimple_call_set_lhs (new_call, gimple_call_lhs (call_stmt));

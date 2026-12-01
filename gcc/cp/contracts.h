@@ -309,6 +309,7 @@ extern tree contract_sip_vtable_fn		(tree, tree);
 extern bool contract_use_sip_entry		(tree);
 extern bool contract_sip_escalating_p		(tree);
 extern bool contract_sip_va_clone_p		(tree);
+extern tree contract_sip_adjusting_entry	(tree, tree, tree);
 extern void contract_define_sip_va_clone	(tree);
 extern tree contract_postcheck_entry_origin	(tree);
 extern tree contract_postcheck_comdat_group	(tree);

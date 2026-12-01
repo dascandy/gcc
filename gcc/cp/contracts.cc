@@ -5325,8 +5325,8 @@ static tree build_thunk_like_call (tree, int, tree *);
    decided.  */
 
 /* True if a call of FN, a virtual function, through a vtable passes FN's
-   SIP rather than zero: if FN has contracts, other than a destructor, a
-   C-variadic or an immediate function.  */
+   SIP rather than zero: if FN has contracts, other than a destructor or an
+   immediate function.  */
 
 bool
 contract_sip_passed_p (tree fn)
@@ -5336,7 +5336,6 @@ contract_sip_passed_p (tree fn)
 	  && !DECL_THUNK_P (fn)
 	  && !DECL_DESTRUCTOR_P (fn)
 	  && !DECL_IMMEDIATE_FUNCTION_P (fn)
-	  && !stdarg_p (TREE_TYPE (fn))
 	  && get_fn_contract_specifiers (DECL_ORIGIN (fn)));
 }
 
@@ -5394,8 +5393,7 @@ obj_type_ref_named_function (tree ref)
 
 /* If CALL, a CALL_EXPR being gimplified, is a C++ call through a vtable
    that has no static chain yet, give it the SIP of the function it names,
-   or zero (contract_sip_passed_p).  Not if it calls a C-variadic
-   function.  */
+   or zero (contract_sip_passed_p).  */
 
 void
 contract_maybe_add_sip (tree call)
@@ -5406,8 +5404,7 @@ contract_maybe_add_sip (tree call)
   if (!fn || TREE_CODE (fn) != OBJ_TYPE_REF
       || CALL_EXPR_STATIC_CHAIN (call)
       || !INDIRECT_TYPE_P (TREE_TYPE (fn))
-      || TREE_CODE (TREE_TYPE (TREE_TYPE (fn))) != METHOD_TYPE
-      || stdarg_p (TREE_TYPE (TREE_TYPE (fn))))
+      || TREE_CODE (TREE_TYPE (TREE_TYPE (fn))) != METHOD_TYPE)
     return;
   tree named = obj_type_ref_named_function (fn);
   if (!named)
@@ -5447,6 +5444,10 @@ static GTY(()) hash_map<tree, tree, pch_traits> *sip_targets;
 
 static GTY(()) hash_map<tree, tree, pch_traits> *sip_thunk_targets;
 
+/* A function -> the list of its per-SIP thunks (define_sip_thunks).  */
+
+static GTY(()) hash_map<tree, tree, pch_traits> *sip_thunk_lists;
+
 /* The SIP entries referred to from a vtable this translation unit emits,
    to be defined (emit_sip_entries).  */
 
@@ -5454,10 +5455,12 @@ static GTY(()) vec<tree, va_gc> *sip_entries_to_define;
 
 static void collect_overridden_functions (tree, tree, tree, vec<tree> &,
 					  vec<tree> &);
+static bool sip_va_function_p (tree);
 
 /* True if FN, a virtual function, is reached through a vtable by way of
    its SIP entry: if it overrides a function whose virtual calls pass its
-   SIP.  Not a destructor, nor a C-variadic or an immediate function.  */
+   SIP, or if it is C-variadic (contract_sip_va_clone).  Not a destructor,
+   nor an immediate function.  */
 
 static bool
 contract_sip_entry_p (tree fn)
@@ -5467,9 +5470,10 @@ contract_sip_entry_p (tree fn)
       || DECL_THUNK_P (fn)
       || DECL_DESTRUCTOR_P (fn)
       || DECL_IMMEDIATE_FUNCTION_P (fn)
-      || stdarg_p (TREE_TYPE (fn))
       || contract_sip_entry_target (fn))
     return false;
+  if (sip_va_function_p (fn))
+    return true;
   auto_vec<tree> bases, binfos;
   tree ctx = DECL_CONTEXT (fn);
   collect_overridden_functions (ctx, TYPE_BINFO (ctx), fn, bases, binfos);
@@ -5520,6 +5524,15 @@ sip_forwarding_function_p (tree fn)
 {
   return (contract_sip_entry_target (fn)
 	  || hash_map_safe_get (sip_thunk_targets, fn));
+}
+
+/* The function ENTRY, a SIP entry or an adjusting entry, is for.  */
+
+static tree
+sip_entry_function (tree entry)
+{
+  tree fn = contract_sip_entry_target (entry);
+  return DECL_THUNK_P (fn) ? THUNK_TARGET (fn) : fn;
 }
 
 /* The SIP entry of FN, a function for which contract_sip_entry_p holds.  */
@@ -5847,10 +5860,9 @@ contract_use_sip_entry (tree fn)
 {
   while (DECL_THUNK_P (fn))
     fn = THUNK_TARGET (fn);
-  tree target = contract_sip_entry_target (fn);
-  if (!target)
+  if (!contract_sip_entry_target (fn))
     return false;
-  mark_used (target);
+  mark_used (sip_entry_function (fn));
   if (!DECL_INITIAL (fn) && !vec_member (fn, sip_entries_to_define))
     vec_safe_push (sip_entries_to_define, fn);
   return true;
@@ -5872,25 +5884,135 @@ contract_sip_escalating_p (tree fn)
 	  || hash_map_safe_get (sip_thunk_targets, fn));
 }
 
+/* Adjusting entries (-ffast-contracts with P3097).
+
+   A slot of a C-variadic function F in the vtable of a base other than
+   the first would hold a thunk of F's SIP entry that adjusts `this'.  GCC
+   cannot emit one: the thunk would have to pass the variadic arguments on,
+   which only an assembler thunk can, and an assembler thunk may clobber
+   the static chain.  The slot holds an adjusting entry instead, a SIP
+   entry of its own that adjusts `this' as the thunk would, and is named
+   after F's thunk with ".sip" appended (mangle_decl), as F's thunk of the
+   entry would be.  It stands for F's thunk (contract_sip_entry_target),
+   which constant evaluation calls in its stead.  */
+
+/* F's this-adjusting thunk -> the adjusting entry that stands for it.  */
+
+static GTY(()) hash_map<tree, tree, pch_traits> *sip_adjusting_entries;
+
+/* FN is what a slot of a vtable being built holds, before `this' is
+   adjusted by DELTA and VCALL_INDEX (build_vtbl_initializer).  If FN is
+   the SIP entry of a C-variadic function, return the adjusting entry that
+   the slot holds instead of a thunk of FN, else NULL_TREE.  */
+
+tree
+contract_sip_adjusting_entry (tree fn, tree delta, tree vcall_index)
+{
+  tree target = contract_sip_entry_target (fn);
+  if (!target || DECL_THUNK_P (target) || !stdarg_p (TREE_TYPE (target)))
+    return NULL_TREE;
+  tree thunk = make_thunk (target, /*this_adjusting=*/1, delta, vcall_index);
+  if (!DECL_NAME (thunk))
+    finish_thunk (thunk);
+  if (tree *adj = hash_map_safe_get (sip_adjusting_entries, thunk))
+    return *adj;
+  tree adj = build_lang_decl_loc (DECL_SOURCE_LOCATION (fn), FUNCTION_DECL,
+				  DECL_NAME (fn), TREE_TYPE (fn));
+  DECL_CONTEXT (adj) = DECL_CONTEXT (fn);
+  DECL_ARTIFICIAL (adj) = DECL_ARTIFICIAL (fn);
+  DECL_IGNORED_P (adj) = true;
+  DECL_VIRTUAL_P (adj) = true;
+  DECL_STATIC_CHAIN (adj) = true;
+  TREE_THIS_VOLATILE (adj) = TREE_THIS_VOLATILE (fn);
+  TREE_READONLY (adj) = TREE_READONLY (fn);
+  DECL_INITIAL (adj) = NULL_TREE;
+  DECL_RESULT (adj) = NULL_TREE;
+  DECL_ARGUMENTS (adj) = sip_copy_parms (fn, adj, /*va=*/false,
+					 /*forwarded=*/true);
+  set_sip_linkage (adj, target);
+  hash_map_maybe_create<hm_ggc> (sip_adjusting_entries);
+  sip_adjusting_entries->put (thunk, adj);
+  sip_targets->put (adj, thunk);
+  return adj;
+}
+
+/* THIS_PARM, the `this' of an adjusting entry that stands for THUNK, a
+   thunk of FN, adjusted as THUNK adjusts it: by its fixed offset, then by
+   the vcall offset it finds in the vtable.  */
+
+static tree
+sip_adjust_this (tree this_parm, tree thunk, tree fn)
+{
+  tree ptr = build_nop (ptr_type_node, this_parm);
+  ptr = fold_build_pointer_plus_hwi (ptr, THUNK_FIXED_OFFSET (thunk));
+  if (tree vcall = THUNK_VIRTUAL_OFFSET (thunk))
+    {
+      ptr = save_expr (ptr);
+      tree vtbl = build1 (INDIRECT_REF, ptr_type_node,
+			  build_nop (build_pointer_type (ptr_type_node), ptr));
+      tree slot = fold_build_pointer_plus (vtbl, fold_convert (sizetype,
+							      vcall));
+      tree off = build1 (INDIRECT_REF, ptrdiff_type_node,
+			 build_nop (build_pointer_type (ptrdiff_type_node),
+				    slot));
+      ptr = fold_build_pointer_plus (ptr, fold_convert (sizetype, off));
+    }
+  return build_nop (TREE_TYPE (DECL_ARGUMENTS (fn)), ptr);
+}
+
+/* The va_list holding the variadic arguments of ENTRY, a SIP entry of a
+   C-variadic function being defined, as a va_list argument: one ENTRY
+   starts, and ends when it returns.  */
+
+static tree
+sip_entry_va_list (tree entry)
+{
+  tree ap = build_decl (DECL_SOURCE_LOCATION (entry), VAR_DECL,
+			get_identifier ("__contract_sip_va"),
+			va_list_type_node);
+  DECL_ARTIFICIAL (ap) = true;
+  DECL_IGNORED_P (ap) = true;
+  TREE_USED (ap) = true;
+  DECL_CONTEXT (ap) = entry;
+  layout_decl (ap, 0);
+  pushdecl (ap);
+  add_decl_expr (ap);
+  bool array_p = TREE_CODE (va_list_type_node) == ARRAY_TYPE;
+  tree ref = (array_p ? decay_conversion (ap, tf_warning_or_error)
+	      : build_address (ap));
+  finish_expr_stmt (build_call_expr (builtin_decl_explicit
+				       (BUILT_IN_VA_START), 2, ref,
+				     tree_last (DECL_ARGUMENTS (entry))));
+  push_cleanup (ap, build_call_expr (builtin_decl_explicit (BUILT_IN_VA_END),
+				     1, unshare_expr (ref)),
+		/*eh_only=*/false);
+  return array_p ? unshare_expr (ref) : ap;
+}
+
 static tree define_sip_thunks (tree);
 
-/* Define ENTRY, the SIP entry of a function F: dispatch on the SIP in the
-   static chain to F's per-SIP thunk for the function the call named
+/* Define ENTRY, the SIP entry of a function F, or an adjusting entry of F
+   (contract_sip_adjusting_entry): dispatch on the SIP in the static chain
+   to F's per-SIP thunk for the function the call named
    (define_sip_thunks), and for any other SIP, zero included, to F, with
-   the arguments forwarded as a thunk forwards them.  The dispatch table is
-   a chain of comparisons of the SIP with the SIP each thunk is for, so
-   that a call of the entry with a known SIP, devirtualized and inlined,
-   folds to the call of the thunk.  */
+   the arguments forwarded as a thunk forwards them; for a C-variadic F,
+   with a va_list of the variadic arguments, to F's per-SIP thunk or to its
+   va_list clone (contract_sip_va_clone).  The dispatch table is a chain of
+   comparisons of the SIP with the SIP each thunk is for, so that a call of
+   the entry with a known SIP, devirtualized and inlined, folds to the call
+   of the thunk.  */
 
 static void
 define_sip_entry (tree entry)
 {
   if (DECL_INITIAL (entry) && DECL_INITIAL (entry) != error_mark_node)
     return;
-  tree fn = contract_sip_entry_target (entry);
+  tree fn = sip_entry_function (entry);
   mark_used (fn);
   /* Before ENTRY's definition starts: they are functions of their own.  */
   tree thunks = define_sip_thunks (fn);
+  bool va = stdarg_p (TREE_TYPE (fn));
+  tree callee = va ? contract_sip_va_clone (fn) : fn;
 
   /* As for a contract wrapper (define_one_contract_wrapper_func): the body
      returns the call, which is never reached for a noreturn function.  */
@@ -5917,6 +6039,14 @@ define_sip_entry (tree entry)
   releasing_vec args;
   for (tree p = DECL_ARGUMENTS (entry); p; p = DECL_CHAIN (p))
     vec_safe_push (args, p);
+  /* An adjusting entry adjusts `this' as the thunk it stands for would
+     (contract_sip_adjusting_entry).  */
+  if (tree thunk = contract_sip_entry_target (entry))
+    if (DECL_THUNK_P (thunk))
+      (*args)[0] = sip_adjust_this ((*args)[0], thunk, fn);
+  /* For a C-variadic FN, the variadic arguments, as a va_list.  */
+  if (va)
+    vec_safe_push (args, sip_entry_va_list (entry));
 
   for (tree t = thunks; t; t = TREE_CHAIN (t))
     {
@@ -5932,7 +6062,7 @@ define_sip_entry (tree entry)
     }
 
   tree call
-    = convert_from_reference (build_thunk_like_call (fn, args->length (),
+    = convert_from_reference (build_thunk_like_call (callee, args->length (),
 						     args->address ()));
   finish_return_stmt (call);
 
@@ -16696,7 +16826,9 @@ sip_thunk_result (tree thunk, tree base)
 
 /* Build the per-SIP thunk of FN for BASE: a function of FN's class with
    FN's type and parameters, with vague linkage, or internal linkage if FN
-   has it, under FN's assembler name with ".sip." and BASE's appended.  */
+   has it, under FN's assembler name with ".sip." and BASE's appended.  The
+   per-SIP thunk of a C-variadic FN takes a va_list of the variadic
+   arguments instead, as FN's va_list clone does.  */
 
 static tree
 build_sip_thunk (tree fn, tree base)
@@ -16704,8 +16836,9 @@ build_sip_thunk (tree fn, tree base)
   maybe_instantiate_noexcept (fn);
   location_t loc = DECL_SOURCE_LOCATION (fn);
   char *nn = concat (IDENTIFIER_POINTER (DECL_NAME (fn)), ".sip", NULL);
+  bool va = stdarg_p (TREE_TYPE (fn));
   tree thunk = build_lang_decl_loc (loc, FUNCTION_DECL, get_identifier (nn),
-				    TREE_TYPE (fn));
+				    va ? sip_va_type (fn) : TREE_TYPE (fn));
   free (nn);
   nn = concat (IDENTIFIER_POINTER (DECL_ASSEMBLER_NAME (fn)), ".sip.",
 	       IDENTIFIER_POINTER (DECL_ASSEMBLER_NAME (base)), NULL);
@@ -16717,8 +16850,7 @@ build_sip_thunk (tree fn, tree base)
   TREE_THIS_VOLATILE (thunk) = TREE_THIS_VOLATILE (fn);
   DECL_INITIAL (thunk) = NULL_TREE;
   DECL_RESULT (thunk) = NULL_TREE;
-  DECL_ARGUMENTS (thunk) = sip_copy_parms (fn, thunk, /*va=*/false,
-					   /*forwarded=*/true);
+  DECL_ARGUMENTS (thunk) = sip_copy_parms (fn, thunk, va, /*forwarded=*/true);
   set_sip_linkage (thunk, fn);
   return thunk;
 }
@@ -16835,12 +16967,14 @@ define_sip_thunk (tree thunk, tree fn, tree base, vec<tree> &binfos)
     }
 
   /* The call of FN, with the arguments forwarded as a thunk forwards
-     them.  */
+     them, or of a C-variadic FN's va_list clone, with the va_list.  */
   releasing_vec args;
   for (tree p = DECL_ARGUMENTS (thunk); p; p = DECL_CHAIN (p))
     vec_safe_push (args, p);
+  tree callee = (stdarg_p (TREE_TYPE (fn)) ? contract_sip_va_clone (fn)
+		 : fn);
   tree call
-    = convert_from_reference (build_thunk_like_call (fn, args->length (),
+    = convert_from_reference (build_thunk_like_call (callee, args->length (),
 						     args->address ()));
   if (!checks)
     finish_return_stmt (call);
@@ -16893,6 +17027,9 @@ define_sip_thunk (tree thunk, tree fn, tree base, vec<tree> &binfos)
 static tree
 define_sip_thunks (tree fn)
 {
+  /* Once for FN's entry and its adjusting entries.  */
+  if (tree *done = hash_map_safe_get (sip_thunk_lists, fn))
+    return *done;
   auto_vec<tree> bases, binfos;
   tree ctx = DECL_CONTEXT (fn);
   collect_overridden_functions (ctx, TYPE_BINFO (ctx), fn, bases, binfos);
@@ -16937,7 +17074,10 @@ define_sip_thunks (tree fn)
       define_sip_thunk (thunk, fn, base, subs);
       thunks = tree_cons (base, thunk, thunks);
     }
-  return nreverse (thunks);
+  thunks = nreverse (thunks);
+  hash_map_maybe_create<hm_ggc> (sip_thunk_lists);
+  sip_thunk_lists->put (fn, thunks);
+  return thunks;
 }
 
 /* True if CONTRACT, of FN, has a usable predicate and a prove or diagnose
