@@ -29332,7 +29332,10 @@ maybe_instantiate_contracts (tree decl, bool for_wrapper)
       || decl == error_mark_node
       || TREE_CODE (decl) != FUNCTION_DECL
       || !DECL_TEMPLATE_INFO (decl)
-      || !DECL_TEMPLATE_INSTANTIATION (decl))
+      /* A friend defined in a class template is not marked as a template
+	 instantiation, but its contracts need substituting all the same.  */
+      || !(DECL_TEMPLATE_INSTANTIATION (decl)
+	   || DECL_FRIEND_PSEUDO_TEMPLATE_INSTANTIATION (decl)))
     return;
 
   tree code_pattern = DECL_TEMPLATE_RESULT (template_for_substitution (decl));
