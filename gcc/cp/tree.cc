@@ -763,9 +763,14 @@ build_aggr_init_expr (tree type, tree init)
   if (fn == NULL_TREE)
     return convert (type, init);
 
-  is_ctor = (TREE_CODE (fn) == ADDR_EXPR
-	     && TREE_CODE (TREE_OPERAND (fn, 0)) == FUNCTION_DECL
-	     && DECL_CONSTRUCTOR_P (TREE_OPERAND (fn, 0)));
+  /* An AGGR_INIT_EXPR being copied (break_out_target_exprs) may call a
+     contract wrapper in place of the constructor
+     (maybe_contract_wrap_call), which is not itself a constructor.  */
+  is_ctor = ((TREE_CODE (init) == AGGR_INIT_EXPR
+	      && AGGR_INIT_VIA_CTOR_P (init))
+	     || (TREE_CODE (fn) == ADDR_EXPR
+		 && TREE_CODE (TREE_OPERAND (fn, 0)) == FUNCTION_DECL
+		 && DECL_CONSTRUCTOR_P (TREE_OPERAND (fn, 0))));
 
   /* We split the CALL_EXPR into its function and its arguments here.
      Then, in expand_expr, we put them back together.  The reason for
